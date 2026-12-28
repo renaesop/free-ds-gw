@@ -67,6 +67,12 @@ services:
 
 推送到 `main` 会运行 Go 测试、静态检查和 Compose 校验，成功后发布 `latest` 与 `sha-<完整提交号>`。推送 `v*` 标签会发布同名标签与提交号标签，不会覆盖 `latest`。可在 Actions 中选择 `main` 或版本标签手动重跑。发布使用自动签发的 `GITHUB_TOKEN`，仅发布任务有 `packages: write`。发布后会核对双架构清单，并在 amd64 运行镜像内置的 `-check`。更新服务器需要执行上面的拉取和重建命令。
 
+## ARTEX 夜间评测
+
+仓库内置 ARTEX nightly build 与靶场评测流水线：从上游 `main` 构建 ARTEX，以 dev/无容器沙箱模式运行，把本网关作为 OpenAI 兼容 LLM provider，并按靶场方案启动 `eval_front` / `eval_back` 隔离网络、SUT 反向代理、OWASP Juice Shop 与自动裁判。完整架构、指标说明和本地运行方式见 [nightly/README.md](nightly/README.md)。
+
+GitHub Actions 工作流 `.github/workflows/artex-nightly.yml` 每日北京时间 02:00 自动执行，也可手动触发。需要先在仓库 Actions secrets 配置至少一个上游密钥（如 `AMD_API_KEY`、`VULTR_API_KEY`、`SANDBASE_API_KEY`、`ORCA_API_KEY` 或 `OPENFERENCE_API_KEY`），或同时配置 `DEEPSEEK_API_KEY` / `OPENROUTER_API_KEY` 并启用付费兜底（手动触发勾选 `allow_paid`，定时任务设置仓库变量 `ARTEX_NIGHTLY_ALLOW_PAID=true`）。评测结果（JSON、Markdown、JSONL trace 与 SUT 日志）作为 Actions artifact 保留 30 天。
+
 ## 源码与离线部署
 
 在项目目录中使用 Docker Compose v2。首次执行下面的命令会从模板生成本地令牌，已有的 `.env` 会保留。

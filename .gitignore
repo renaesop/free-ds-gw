@@ -3,6 +3,10 @@
 !.env.example
 /data/
 /free-ds-gw
+/nightly-reports/
+/nightly-config.json
+__pycache__/
+*.py[cod]
 *.db
 *.test
 coverage.out

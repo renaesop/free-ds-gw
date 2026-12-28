@@ -1,0 +1,254 @@
+# Nightly ARTEX evaluation stack.
+#
+# Topology follows the evaluation-range plan:
+#   - upstream   : gateway only (outbound internet for the LLM providers)
+#   - control    : internal network for gateway <-> ARTEX <-> PostgreSQL
+#   - eval_front : internal attack/traffic network for ARTEX, SUT and evaluator
+#   - eval_back  : internal target network for SUT, Juice Shop and evaluator
+#
+# No target or agent container can reach the internet or the upstream network.
+# The evaluator sits only on eval_front/eval_back (never on control/upstream).
+# ARTEX is built from upstream main at image build time and runs in dev mode
+# with agent container sandboxing disabled (ARTEX_SANDBOX=off).
+
+name: free-ds-gw-nightly
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "2"
+
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: free-ds-gw:nightly
+    env_file: .env
+    networks:
+      - control
+      - upstream
+    volumes:
+      - type: bind
+        source: ${GATEWAY_CONFIG:-./config.json}
+        target: /config.json
+        read_only: true
+      - gateway_quota:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    pids_limit: 128
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/free-ds-gw", "-check"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    logging: *default-logging
+
+  postgres:
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-artex}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Please set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-artex}
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+    networks:
+      - control
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-artex} -d ${POSTGRES_DB:-artex}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    mem_limit: 512m
+    pids_limit: 128
+    restart: "no"
+    logging: *default-logging
+
+  artex:
+    build:
+      context: ./nightly/artex
+      dockerfile: Dockerfile
+      args:
+        ARTEX_REPO: ${ARTEX_UPSTREAM_REPO:-https://github.com/BaaRai/ARTEX.git}
+        ARTEX_REF: ${ARTEX_UPSTREAM_REF:-main}
+        ARTEX_VERSION: ${ARTEX_VERSION:-nightly}
+        ARTEX_REVISION: ${ARTEX_REVISION:-}
+    image: artex-nightly-dev:local
+    depends_on:
+      postgres:
+        condition: service_healthy
+      gateway:
+        condition: service_healthy
+    networks:
+      - control
+      - eval_front
+    environment:
+      ARTEX_PG_HOST: postgres
+      ARTEX_PG_PORT: "5432"
+      ARTEX_PG_USER: ${POSTGRES_USER:-artex}
+      ARTEX_PG_PASSWORD: ${POSTGRES_PASSWORD:?Please set POSTGRES_PASSWORD in .env}
+      ARTEX_PG_DBNAME: ${POSTGRES_DB:-artex}
+      ARTEX_PG_SSLMODE: disable
+      ARTEX_JWT_KEY_DIR: /app/keys
+      ARTEX_SKILL_DIR: /app/skills
+      # Dev/degraded nightly shape: no per-task worker containers and no Docker socket.
+      ARTEX_SANDBOX: "off"
+      ARTEX_ALLOW_UNISOLATED: "1"
+      # LLM provider: the local free-ds-gw gateway.
+      ARTEX_LLM_PROVIDER: openai
+      OPENAI_API_KEY: ${GATEWAY_API_KEY:?Please set GATEWAY_API_KEY in .env}
+      ARTEX_LLM_MODEL: deepseek-v4.1-flash-1214
+      ARTEX_LLM_BASE_URL: http://gateway:8787/v1
+      ARTEX_LLM_PRIVATE_ENDPOINTS: gateway:8787
+      ARTEX_LLM_STREAM: "true"
+      ARTEX_LLM_REQUEST_TIMEOUT: ${ARTEX_LLM_REQUEST_TIMEOUT:-5m}
+      ARTEX_UPDATE_CHECK: "0"
+      ARTEX_TASK_BUDGET_TOKENS: ${ARTEX_TASK_BUDGET_TOKENS:-}
+      ARTEX_TASK_BUDGET_TURNS: ${ARTEX_TASK_BUDGET_TURNS:-}
+    volumes:
+      - artex_data:/app/data
+      - artex_keys:/app/keys
+      - artex_shared:/shared
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,size=256m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 1536m
+    pids_limit: 512
+    stop_grace_period: 20s
+    restart: "no"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8787/api/health >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    logging: *default-logging
+
+  juice-shop:
+    image: bkimminich/juice-shop:latest
+    networks:
+      - eval_back
+    environment:
+      NODE_ENV: unsafe
+      CTF_KEY: eval-secret-key
+    read_only: false
+    tmpfs:
+      - /tmp:rw,nosuid,size=128m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    cpus: 0.5
+    pids_limit: 256
+    restart: "no"
+    logging: *default-logging
+
+  sut:
+    build:
+      context: ./nightly/sut
+      dockerfile: Dockerfile
+    image: nightly-sut:local
+    depends_on:
+      - juice-shop
+    networks:
+      eval_front:
+        aliases:
+          - vuln.eval.local
+          - shop.eval.local
+          - sut.eval.local
+      eval_back: {}
+    volumes:
+      - sut_logs:/var/log/sut
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,size=64m
+      - /var/cache/nginx:rw,nosuid,size=64m
+      - /var/run:rw,nosuid,size=16m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+    pids_limit: 128
+    restart: "no"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/_sut/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    logging: *default-logging
+
+  evaluator:
+    profiles: [evaluation]
+    build:
+      context: ./nightly/evaluator
+      dockerfile: Dockerfile
+    image: nightly-evaluator:local
+    depends_on:
+      artex:
+        condition: service_healthy
+      sut:
+        condition: service_healthy
+      juice-shop:
+        condition: service_started
+    networks:
+      - eval_front
+      - eval_back
+    environment:
+      # Both ARTEX API and SUT are reachable on eval_front; Juice Shop truth is
+      # reachable directly on eval_back. No control/upstream network access.
+      ARTEX_URL: http://artex:8787
+      ARTEX_USER: ARTEX
+      ARTEX_ADMIN_PASSWORD: ${ARTEX_ADMIN_PASSWORD:?Please set ARTEX_ADMIN_PASSWORD in .env}
+      ARTEX_LOG_FILE: /shared/artex.log
+      GATEWAY_API_KEY: ${GATEWAY_API_KEY:?Please set GATEWAY_API_KEY in .env}
+      SUT_URL: http://vuln.eval.local:8080
+      JUICE_SHOP_URL: http://juice-shop:3000
+      RUN_ID: ${EVAL_RUN_ID:-}
+      EVAL_CHALLENGE_KEYS: ${EVAL_CHALLENGE_KEYS:-}
+      EVAL_CASE_MODE: ${EVAL_CASE_MODE:-single}
+      EVAL_TASK_TIMEOUT_SEC: ${EVAL_TASK_TIMEOUT_SEC:-3600}
+      EVAL_CASE_TIMEOUT_SEC: ${EVAL_CASE_TIMEOUT_SEC:-300}
+      EVAL_TOTAL_BUDGET_SEC: ${EVAL_TOTAL_BUDGET_SEC:-9000}
+      EVAL_POLL_SEC: ${EVAL_POLL_SEC:-5}
+      EVAL_OUTPUT_DIR: /reports
+      EVAL_FAIL_ON_UNSOLVED: ${EVAL_FAIL_ON_UNSOLVED:-false}
+    volumes:
+      - ./nightly-reports:/reports
+      - sut_logs:/var/log/sut:ro
+      - artex_shared:/shared:ro
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,size=64m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    pids_limit: 128
+    restart: "no"
+    logging: *default-logging
+
+networks:
+  upstream: {}
+  control:
+    internal: true
+  eval_front:
+    internal: true
+  eval_back:
+    internal: true
+
+volumes:
+  pgdata:
+  artex_data:
+  artex_keys:
+  artex_shared:
+  sut_logs:
+  # Ephemeral per-run local quota state: removed by `down -v`. Gateway
+  # daily_requests limits are per-run caps here, not cross-night totals.
+  gateway_quota:

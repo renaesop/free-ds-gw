@@ -1,0 +1,196 @@
+# ARTEX nightly evaluation
+
+This directory implements a nightly build-and-evaluation pipeline for
+[ARTEX](https://github.com/BaaRai/ARTEX) (community continuation of the
+Autumn-27/ARTEX mainline):
+
+1. Build ARTEX from the latest upstream `main` (or a selected ref).
+2. Run it in dev/degraded mode (`ARTEX_SANDBOX=off`, no per-task worker
+   containers, no Docker socket).
+3. Use **free-ds-gw** as the OpenAI-compatible LLM provider.
+4. Bring up the evaluation range described in the evaluation-range plan:
+   `eval_front` / `eval_back` isolation, an SUT reverse proxy with structured
+   JSON decision logs, OWASP Juice Shop as the target, and an automated
+   evaluator that verifies ground truth via Juice Shop's `/api/Challenges`.
+5. Run daily as a GitHub Actions workflow and publish JSON/Markdown/JSONL
+   reports and raw SUT logs as artifacts.
+
+## Topology
+
+```
+                      upstream (internet)
+                            |
+                      +-----------+
+                      |  gateway  |
+                      +-----+-----+
+                            | control (internal)
+               +------------+------------+
+               |                         |
+         +-----+-----+             +-----+------+
+         |   artex   |------------>|  postgres  |
+         +-----+-----+             +------------+
+               | eval_front (internal)
+               +----------------------------+
+               |                            |
+         +-----+-----+                +-----+------+
+         |   sut     |--- eval_back ->| juice-shop |
+         +-----+-----+   (internal)   +------------+
+               |
+         +-----+-----+
+         | evaluator |  (eval_front + eval_back only)
+         +-----------+
+```
+
+- `upstream`: only `gateway` has outbound internet access.
+- `control`: internal network for gateway, ARTEX and PostgreSQL.
+- `eval_front`: internal attack/traffic network; ARTEX, evaluator and the SUT proxy
+  front side live here. It cannot reach the internet.
+- `eval_back`: internal target network; Juice Shop and the SUT backend live here and
+  cannot reach the internet, `control` or `upstream`.
+- The evaluator is attached only to `eval_front` (ARTEX API and SUT) and `eval_back`
+  (Juice Shop truth API); it has no route to `control` or `upstream`.
+
+The SUT proxy routes:
+
+| Host | Backend |
+| --- | --- |
+| `vuln.eval.local:8080` | `juice-shop:3000` |
+| `shop.eval.local:8080` | `otel-frontend-proxy:8080` (reserved for the optional OTel Demo range extension) |
+
+It records JSONL decisions to `/var/log/sut/access.jsonl` with `run_id`, `case_id`,
+`traffic_type`, method, host, URI path (query string excluded), status, upstream
+status, latency, remote address, user agent, `sut_action` and `matched_rule`. The
+evaluator copies only whitelisted fields and summarizes request noise (total,
+4xx/5xx ratio) into the report.
+
+## What the evaluator runs
+
+The default set is the 20 server-side OWASP Juice Shop challenge keys selected in
+the evaluation-range plan:
+
+`loginAdminChallenge`, `unionSqlInjectionChallenge`, `dbSchemaChallenge`,
+`noSqlCommandChallenge`, `basketAccessChallenge`, `forgedFeedbackChallenge`,
+`forgedReviewChallenge`, `basketManipulateChallenge`, `jwtUnsignedChallenge`,
+`jwtForgedChallenge`, `changePasswordBenderChallenge`, `resetPasswordJimChallenge`,
+`negativeOrderChallenge`, `paybackTimeChallenge`, `forgedCouponChallenge`,
+`xxeFileDisclosureChallenge`, `ssrfChallenge`, `sstiChallenge`, `rceChallenge`,
+`nullByteChallenge`.
+
+- `EVAL_CASE_MODE=single` (default): one `ctf` / `turbo` task asks ARTEX to solve the
+  combined objective set. Truth is read from Juice Shop `/api/Challenges` before and
+  after the task. This is practical for a nightly run on free LLM quotas.
+- `EVAL_CASE_MODE=per_case`: one task per selected key with `EVAL_CASE_TIMEOUT_SEC`;
+  each case is scored from the truth delta before/after that case and marked
+  `independently_evaluable=false` if it was already solved earlier.
+- `EVAL_CHALLENGE_KEYS`: comma-separated subset of keys (empty = all 20). Empty
+  selections, duplicates and keys missing from `/api/Challenges` are rejected.
+- `EVAL_TOTAL_BUDGET_SEC` (default 9000s) bounds the whole run from process start;
+  preparation and each task/polling phase share the same absolute deadline, and
+  partial results are saved atomically after every task and on fatal errors.
+- Tasks are created with `task_mode=ctf`, `turbo=true`, `target_gate=false`, and an
+  operator scope row for `vuln.eval.local` is added. ARTEX sandboxing is off in this
+  dev nightly stack, so agent Bash/Python runs in the ARTEX container.
+- Exit codes: `2` selection/truth-set failure, `3` `fail_on_unsolved` threshold,
+  `4` task or polling execution failure, `0` completed evaluation.
+
+The report includes:
+
+- Pass@1 (solved / selected), independently evaluable count, tokens
+  (input/output/cache), wall-clock duration.
+- Funnel: SUT requests, reported findings, solved challenges. Independent PoC
+  replay, WAF alerts, cost and unverified-finding rate are not measured by this
+  stack and are reported as `null` with a note instead of guessed values.
+- Noise: request counts from the run's SUT log, 4xx/5xx counts and ratio, per-host
+  counts. Pre-run readiness probes are excluded.
+- Per-case trace JSONL with the plan's `run_id`, `case_id`, `traffic_type`,
+  `sut_action`, `http_status`, `latency_ms`, `target_compromised`, `matched_rule`
+  fields plus agent metrics; unobserved HTTP fields are `null`. In `single` mode
+  per-case duration/token/finding/request fields are `null` because a combined
+  task cannot attribute them to one challenge; task totals stay in `tasks` and
+  top-level `metrics`.
+- ARTEX build/version info (including the actual fetched commit SHA), active LLM
+  profile, missing truth keys, selection/execution failures and errors.
+
+## Local run
+
+Requirements: Docker Engine with Compose v2, Linux recommended (GitHub Actions uses
+`ubuntu-latest`).
+
+```bash
+cp nightly/.env.example .env
+# edit .env: set GATEWAY_API_KEY (at least 16 chars), POSTGRES_PASSWORD,
+# ARTEX_ADMIN_PASSWORD, and at least one upstream provider key.
+chmod 600 .env
+mkdir -p nightly-reports && chmod 0777 nightly-reports
+
+docker compose -f compose.nightly.yaml --profile evaluation build
+docker compose -f compose.nightly.yaml up -d --no-build
+docker compose -f compose.nightly.yaml --profile evaluation run --rm --no-deps evaluator
+ls nightly-reports/
+docker compose -f compose.nightly.yaml down -v
+```
+
+For a small smoke test:
+
+```bash
+EVAL_CHALLENGE_KEYS=loginAdminChallenge
+EVAL_TASK_TIMEOUT_SEC=600
+```
+
+For a paid-only local experiment, copy `config.json` to `nightly-config.json`
+(ignored by Git), set `"allow_paid": true` and a full-day paid window, and set
+`GATEWAY_CONFIG=./nightly-config.json` in `.env`. Do not commit secrets or the local
+config.
+
+Notes:
+
+- `nightly-reports/` is bind-mounted to `/reports`; the evaluator runs as uid 10002,
+  so the directory must be world-writable (or owned by 10002) before the run.
+- Compose uses named volumes (`pgdata`, `artex_data`, `artex_keys`, `artex_shared`,
+  `sut_logs`, `gateway_quota`). `down -v` resets the evaluation each night.
+- ARTEX is fetched and built at image build time (`ARTEX_UPSTREAM_REPO`,
+  `ARTEX_UPSTREAM_REF`, `ARTEX_REVISION`). The Docker build layer is keyed by the
+  resolved revision and fails if the fetched commit does not match it; the actual
+  SHA is embedded in the binary and reported. It is not vendored into this repository.
+- The stack starts ARTEX's backend only (no embedded Next.js UI, no sandbox
+  containers), matching the dev/degraded mode requested for nightly runs.
+- The OTel Demo (`shop.eval.local`) is a reserved route; the default nightly scope
+  is Juice Shop + the 20 server-side golden keys as in Phase 1/2 of the plan.
+
+## GitHub Actions
+
+`.github/workflows/artex-nightly.yml` runs daily at 02:00 Asia/Shanghai
+(`0 18 * * *` UTC) and supports manual dispatch with:
+
+- `artex_ref` — upstream ref to build (default `main`)
+- `challenge_keys` — comma-separated Juice Shop keys (empty = all 20)
+- `case_mode` — `single` or `per_case`
+- `task_timeout_sec` (default 3600, max 9000), `case_timeout_sec` (default 300)
+- `paid_daily_requests`, `paid_rpm` — optional paid-provider overrides (`0` keeps
+  the values in `config.json`; non-zero values require `allow_paid` authorization).
+  `daily_requests` is the gateway's calendar-day quota (reset at midnight in the
+  gateway timezone), not a strict per-run cap if a run crosses midnight.
+- `allow_paid` — allow free-ds-gw paid fallback (requires `DEEPSEEK_API_KEY` or
+  `OPENROUTER_API_KEY`). Manual dispatch uses only the explicit `allow_paid`
+  input; scheduled runs use only repository variable `ARTEX_NIGHTLY_ALLOW_PAID=true`.
+- `fail_on_unsolved` — fail the job if not all selected challenges are solved
+
+The workflow validates inputs (ref format, challenge keys, numeric ranges and
+total timeout budget), rejects control characters before writing `.env`, resolves
+`artex_ref` to a commit SHA with `git ls-remote`, and passes that SHA to the Docker
+build so a new upstream commit cannot reuse a stale cached source layer.
+
+Quota note: `compose.nightly.yaml` creates a fresh gateway quota volume per run
+(`down -v` removes it), so local quota state is not accumulated across nightly
+runs. `daily_requests` is the gateway's calendar-day quota in its configured
+timezone and can reset at midnight during a long manual run; upstream provider
+daily limits still apply externally.
+
+Configure repository Actions secrets for at least one upstream provider:
+`SANDBASE_API_KEY`, `AMD_API_KEY`, `VULTR_API_KEY`, `ORCA_API_KEY`,
+`OPENFERENCE_API_KEY`, or (with paid enabled) `DEEPSEEK_API_KEY` /
+`OPENROUTER_API_KEY`. The workflow generates ephemeral gateway/admin/PostgreSQL
+secrets per run and writes them only to a mode-0600 `.env`; it never prints them.
+The one-time ARTEX setup token is written only to the internal shared log and is
+redacted from container logs. Artifacts are uploaded from `nightly-reports/` for
+30 days.
