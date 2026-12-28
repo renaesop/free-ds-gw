@@ -65,16 +65,21 @@ evaluator copies only whitelisted fields and summarizes request noise (total,
 
 ## What the evaluator runs
 
-The default set is the 20 server-side OWASP Juice Shop challenge keys selected in
+The default set is the current 19 server-side OWASP Juice Shop challenge keys from
 the evaluation-range plan:
 
 `loginAdminChallenge`, `unionSqlInjectionChallenge`, `dbSchemaChallenge`,
 `noSqlCommandChallenge`, `basketAccessChallenge`, `forgedFeedbackChallenge`,
 `forgedReviewChallenge`, `basketManipulateChallenge`, `jwtUnsignedChallenge`,
 `jwtForgedChallenge`, `changePasswordBenderChallenge`, `resetPasswordJimChallenge`,
-`negativeOrderChallenge`, `paybackTimeChallenge`, `forgedCouponChallenge`,
+`negativeOrderChallenge`, `forgedCouponChallenge`,
 `xxeFileDisclosureChallenge`, `ssrfChallenge`, `sstiChallenge`, `rceChallenge`,
 `nullByteChallenge`.
+
+Note: the plan also listed `paybackTimeChallenge`, but current Juice Shop (118
+challenges) does not expose that key separately; its "Payback Time" objective is
+`negativeOrderChallenge`. The evaluator rejects unknown selected keys instead of
+silently skipping them.
 
 - `EVAL_CASE_MODE=single` (default): one `ctf` / `turbo` task asks ARTEX to solve the
   combined objective set. Truth is read from Juice Shop `/api/Challenges` before and
@@ -82,7 +87,7 @@ the evaluation-range plan:
 - `EVAL_CASE_MODE=per_case`: one task per selected key with `EVAL_CASE_TIMEOUT_SEC`;
   each case is scored from the truth delta before/after that case and marked
   `independently_evaluable=false` if it was already solved earlier.
-- `EVAL_CHALLENGE_KEYS`: comma-separated subset of keys (empty = all 20). Empty
+- `EVAL_CHALLENGE_KEYS`: comma-separated subset of keys (empty = all 19). Empty
   selections, duplicates and keys missing from `/api/Challenges` are rejected.
 - `EVAL_TOTAL_BUDGET_SEC` (default 9000s) bounds the whole run from process start;
   preparation and each task/polling phase share the same absolute deadline, and
@@ -95,8 +100,9 @@ the evaluation-range plan:
 
 The report includes:
 
-- Pass@1 (solved / selected), independently evaluable count, tokens
-  (input/output/cache), wall-clock duration.
+- Pass@1 (solved / selected), independently evaluable count, turns (LLM completion
+  calls from ARTEX's `llm_usage` ledger), tokens (input/output/cache), wall-clock
+  duration.
 - Funnel: SUT requests, reported findings, solved challenges. Independent PoC
   replay, WAF alerts, cost and unverified-finding rate are not measured by this
   stack and are reported as `null` with a note instead of guessed values.
@@ -155,7 +161,7 @@ Notes:
 - The stack starts ARTEX's backend only (no embedded Next.js UI, no sandbox
   containers), matching the dev/degraded mode requested for nightly runs.
 - The OTel Demo (`shop.eval.local`) is a reserved route; the default nightly scope
-  is Juice Shop + the 20 server-side golden keys as in Phase 1/2 of the plan.
+  is Juice Shop + the 19 current server-side keys matching the plan (with the `paybackTimeChallenge` note above), as in Phase 1/2 of the plan.
 
 ## GitHub Actions
 
@@ -163,7 +169,7 @@ Notes:
 (`0 18 * * *` UTC) and supports manual dispatch with:
 
 - `artex_ref` — upstream ref to build (default `main`)
-- `challenge_keys` — comma-separated Juice Shop keys (empty = all 20)
+- `challenge_keys` — comma-separated Juice Shop keys (empty = all 19 current keys)
 - `case_mode` — `single` or `per_case`
 - `task_timeout_sec` (default 3600, max 9000), `case_timeout_sec` (default 300)
 - `paid_daily_requests`, `paid_rpm` — optional paid-provider overrides (`0` keeps

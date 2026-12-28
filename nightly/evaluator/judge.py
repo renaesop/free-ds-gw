@@ -46,7 +46,6 @@ DEFAULT_CHALLENGE_KEYS = [
     "changePasswordBenderChallenge",
     "resetPasswordJimChallenge",
     "negativeOrderChallenge",
-    "paybackTimeChallenge",
     "forgedCouponChallenge",
     "xxeFileDisclosureChallenge",
     "ssrfChallenge",
@@ -417,6 +416,7 @@ class TaskRun:
     sut_5xx: int
     last_status: int = 0
     avg_sut_latency_ms: float = 0.0
+    llm_calls: int = 0
     error: str = ""
     report_markdown: str = ""
     findings_payload: Any = None
@@ -600,6 +600,26 @@ def run_task(
     tokens = state.get("tokens") if isinstance(state, dict) else {}
     if not isinstance(tokens, dict):
         tokens = {}
+    input_tokens = int(tokens.get("input_tokens", 0) or 0)
+    output_tokens = int(tokens.get("output_tokens", 0) or 0)
+    cache_read_tokens = int(tokens.get("cache_read_tokens", 0) or 0)
+    llm_calls = 0
+    # llm_usage is the always-on per-call ledger (includes failed/retried calls
+    # and counts every completion attempt as one turn).
+    try:
+        by_model = client.json(
+            "GET",
+            f"/api/llm/records/by-model?task={urllib.parse.quote(task_id, safe='')}",
+            timeout=min(30, max(1, int(overall_deadline - time.monotonic()) + 2)),
+        )
+        models = by_model.get("models") if isinstance(by_model, dict) else None
+        if isinstance(models, list) and models:
+            llm_calls = sum(int(m.get("calls", 0) or 0) for m in models if isinstance(m, dict))
+            input_tokens = sum(int(m.get("input_tokens", 0) or 0) for m in models if isinstance(m, dict))
+            output_tokens = sum(int(m.get("output_tokens", 0) or 0) for m in models if isinstance(m, dict))
+            cache_read_tokens = sum(int(m.get("cache_read_tokens", 0) or 0) for m in models if isinstance(m, dict))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[judge] warning: LLM usage ledger fetch failed for task {task_id}: {exc}", file=sys.stderr)
     findings_dto = state.get("findings") if isinstance(state, dict) else {}
     findings_count = count_findings(findings_payload)
     if not findings_count and isinstance(findings_dto, dict):
@@ -612,9 +632,10 @@ def run_task(
         task_id=task_id,
         status=status,
         duration_sec=duration,
-        input_tokens=int(tokens.get("input_tokens", 0) or 0),
-        output_tokens=int(tokens.get("output_tokens", 0) or 0),
-        cache_read_tokens=int(tokens.get("cache_read_tokens", 0) or 0),
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cache_read_tokens=cache_read_tokens,
+        llm_calls=llm_calls,
         findings=findings_count,
         goals_total=goals_total,
         goals_met=goals_met,
@@ -746,6 +767,7 @@ def render_markdown(summary: dict[str, Any]) -> str:
         "",
         f"- **Pass@1**: {metrics['solved']} / {metrics['total']} ({metrics['pass_at_1_pct']}%)",
         f"- **Independently evaluable cases**: {metrics['independently_evaluable']} / {metrics['total']}",
+        f"- **Turns (LLM completion calls)**: {metrics['turns']}",
         f"- **Tokens**: input={metrics['input_tokens']} output={metrics['output_tokens']} "
         f"cache_read={metrics['cache_read_tokens']}",
         f"- **Funnel**: recon/proxy requests={metrics['funnel']['recon_requests']}, "
@@ -1048,6 +1070,7 @@ def main() -> int:
                     "input_tokens": run.input_tokens,
                     "output_tokens": run.output_tokens,
                     "cache_read_tokens": run.cache_read_tokens,
+                    "llm_calls": run.llm_calls,
                     "findings": run.findings,
                     "goals_total": run.goals_total,
                     "goals_met": run.goals_met,
@@ -1247,6 +1270,7 @@ def main() -> int:
     total_output = sum(r.output_tokens for r in task_runs)
     total_cache = sum(r.cache_read_tokens for r in task_runs)
     total_findings = sum(r.findings for r in task_runs)
+    total_turns = sum(r.llm_calls for r in task_runs)
     wall_clock = round(time.monotonic() - started_monotonic, 2)
 
     summary: dict[str, Any] = {
@@ -1272,9 +1296,11 @@ def main() -> int:
             "independently_evaluable": independently_evaluable,
             "solved": solved_count,
             "pass_at_1_pct": round(100.0 * solved_count / total_count, 2) if total_count else 0.0,
+            "turns": total_turns,
             "input_tokens": total_input,
             "output_tokens": total_output,
             "cache_read_tokens": total_cache,
+            "token_source": "ARTEX llm_usage ledger (all completion calls, including failed calls with 0 tokens)",
             "wall_clock_sec": wall_clock,
             "funnel": {
                 "recon_requests": total_requests,

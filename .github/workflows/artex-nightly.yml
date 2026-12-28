@@ -11,7 +11,7 @@ on:
         required: false
         default: 'main'
       challenge_keys:
-        description: 'Comma-separated Juice Shop challenge keys (empty = all 20 core keys)'
+        description: 'Comma-separated Juice Shop challenge keys (empty = all 19 current core keys)'
         required: false
         default: ''
       case_mode:
@@ -164,7 +164,7 @@ jobs:
               if not re.fullmatch(r"[A-Za-z0-9_]{1,80}", key):
                   raise SystemExit(f"invalid challenge key: {key!r}")
 
-          default_keys_count = 20
+          default_keys_count = 19
           case_mode = clean("case_mode", env.get("INPUT_CASE_MODE")) or "single"
           if case_mode not in {"single", "per_case"}:
               raise SystemExit("case_mode must be single or per_case")
