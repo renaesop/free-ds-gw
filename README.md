@@ -4,7 +4,70 @@
 
 **默认只监听本机，付费关闭。** 适合个人或内部开发评测。每个启用的上游都可能收到完整请求，包括历史消息、工具参数和图片。请只启用你信任且有权使用的渠道。AMD 和 ModelScope 仅限开发评估，勿共享密钥、用于生产或向其提交敏感数据。
 
-## 快速开始
+## 服务器部署（GHCR）
+
+[自动构建记录](https://github.com/renaesop/free-ds-gw/actions/workflows/ghcr.yml) · [镜像包](https://github.com/renaesop/free-ds-gw/pkgs/container/free-ds-gw) · [Compose 文件](https://github.com/renaesop/free-ds-gw/blob/main/compose.ghcr.yaml)
+
+服务器需要 Docker 和 Compose v2，支持 Linux amd64、arm64。使用镜像内置的默认路由，服务器仅需 `compose.yaml` 和本地 `.env`。无需 Go、源码或本地编译。
+
+### 首次安装
+
+在服务器的空目录运行以下命令。它会下载 Compose 文件和空模板，只在本地生成随机网关令牌。已有的 `.env` 会保留。
+
+```bash
+mkdir -p free-ds-gw && cd free-ds-gw
+base=https://raw.githubusercontent.com/renaesop/free-ds-gw/main
+curl -fsSL "$base/compose.ghcr.yaml" -o compose.yaml
+curl -fsSL "$base/.env.example" -o .env.example
+if [ ! -e .env ]; then
+  (umask 077 && sed "s/^GATEWAY_API_KEY=$/GATEWAY_API_KEY=$(openssl rand -hex 32)/" .env.example > .env)
+fi
+chmod 600 .env
+```
+
+用本地编辑器在 `.env` 填入至少一个上游密钥。也可使用已经准备好的 `.env`。保管好 `GATEWAY_API_KEY`，客户端用它连接网关。不要将密钥写入 Git、Compose 文件、镜像或 Actions 日志。
+
+如果 GHCR 包是私有的，先用对该包有读取权限的账号运行 `docker login ghcr.io -u 你的GitHub用户名`，在密码提示处输入有 `read:packages` 权限的 GitHub 个人访问令牌（classic）。公开包可直接拉取。服务器不需要包写入权限，GitHub 仓库和镜像包的可见性分别管理。
+
+```bash
+docker compose pull
+docker compose up -d
+docker compose ps
+curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8787/healthz
+```
+
+已克隆仓库时，可直接在仓库根目录运行 `docker compose -f compose.ghcr.yaml up -d --pull always`。仓库里的 `compose.yaml` 仍用于源码构建和本地离线镜像。
+
+### 更新与回滚
+
+- 更新镜像后运行 `docker compose pull && docker compose up -d`。只改了密钥时运行 `docker compose up -d --force-recreate`。
+- 可在服务器的 `.env` 设置 `GATEWAY_TAG=sha-完整的40位提交号` 或 `GATEWAY_TAG=v1.2.3`，选择已经发布的标签再执行更新。默认使用 `latest`。若要固定到不可变镜像，在 Compose 的 `image` 字段使用构建摘要中的 `ghcr.io/renaesop/free-ds-gw@sha256:...`。
+- 默认仅绑定 `127.0.0.1:8787`。在 `.env` 设置 `GATEWAY_PORT` 可修改宿主机端口。跨机器调用请使用受控的私网或带 TLS 的反向代理。
+- `quota` 命名卷保存限额和冷却记录，更新时保持目录名和 Compose 项目名不变。请勿使用 `docker compose down -v`，它会删除计数卷。内存会话绑定在重建容器时清空。
+
+### 自定义路由和时段
+
+要覆盖内置配置，可在服务器下载并编辑 `config.json`，然后在与 `compose.yaml` 同一目录创建 `compose.override.yaml`。已有自定义配置时直接复用，避免覆盖。
+
+```bash
+test -e config.json || curl -fsSL https://raw.githubusercontent.com/renaesop/free-ds-gw/main/config.json -o config.json
+chmod 644 config.json
+```
+
+```yaml
+services:
+  gateway:
+    volumes:
+      - ./config.json:/config.json:ro
+```
+
+`config.json` 只存非保密设置，须允许容器的非 root 用户读取。运行 `docker compose up -d --force-recreate` 使变更生效。自定义文件会覆盖后续版本的内置配置。
+
+### 发布规则
+
+推送到 `main` 会运行 Go 测试、静态检查和 Compose 校验，成功后发布 `latest` 与 `sha-<完整提交号>`。推送 `v*` 标签会发布同名标签与提交号标签，不会覆盖 `latest`。可在 Actions 中选择 `main` 或版本标签手动重跑。发布使用自动签发的 `GITHUB_TOKEN`，仅发布任务有 `packages: write`。发布后会核对双架构清单，并在 amd64 运行镜像内置的 `-check`。更新服务器需要执行上面的拉取和重建命令。
+
+## 源码与离线部署
 
 在项目目录中使用 Docker Compose v2。首次执行下面的命令会从模板生成本地令牌，已有的 `.env` 会保留。
 
@@ -156,6 +219,6 @@ FREE_DS_ONLY=sandbase FREE_DS_LIVE_429=1 go test -v -count=1 -run '^TestLive429$
 
 ### 运行配置
 
-此版本的 `config.json` 与 `config.live.json` 初始内容一致，默认关闭付费、暂停魔搭，不接入 77AI。Compose 默认读取前者。若已单独修改后者，在 `.env` 设置 `GATEWAY_CONFIG=config.live.json` 后执行 `docker compose up -d --force-recreate`。直接启动时以 `-config` 指定所需文件。两份配置都不包含密钥。
+此版本的 `config.json` 与 `config.live.json` 初始内容一致，默认关闭付费、暂停魔搭，不接入 77AI。源码版 Compose 默认读取前者。若已单独修改后者，在 `.env` 设置 `GATEWAY_CONFIG=config.live.json` 后执行 `docker compose up -d --force-recreate`。直接启动时以 `-config` 指定所需文件。两份配置都不包含密钥。
 
 OrcaRouter 免费档已通过普通、流式和限流切换测试。如果遇到 `429 err_free_access_denied`，请在创建该密钥的工作区所有者账号下打开「设置 → 账户 → 账号关联」，核对已绑定的 GitHub 账号是否满足[免费资格要求](https://docs.orcarouter.ai/zh/routing/free-models)。等待限流窗口重置无法解决资格问题。该渠道在本配置中只接收不超过 12,000 字节的请求，单次提示词仍须符合服务商限制。
