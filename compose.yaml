@@ -1,0 +1,17 @@
+services:
+  gateway:
+    build: .
+    image: free-ds-gw:local
+    env_file: .env
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - ./${GATEWAY_CONFIG:-config.json}:/config.json:ro
+      - quota:/data
+    restart: unless-stopped
+    stop_grace_period: 35s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+volumes:
+  quota:

@@ -1,0 +1,110 @@
+{
+  "timezone": "Asia/Shanghai",
+  "windows": [
+    "00:00-24:00"
+  ],
+  "sticky_minutes": 180,
+  "sticky_wait_ms": 1500,
+  "queue_wait_ms": 5000,
+  "long_request_bytes": 48000,
+  "attempt_timeout_seconds": 180,
+  "stream_idle_seconds": 60,
+  "allow_paid": false,
+  "providers": [
+    {
+      "name": "openference",
+      "tier": "free",
+      "key_env": "OPENFERENCE_API_KEY",
+      "base_url": "https://api.openference.com/v1",
+      "model": "DeepSeek-V4.1-Flash-1214-Free",
+      "rpm": 30,
+      "concurrency": 1,
+      "stream_only": true,
+      "expires_at": "2027-02-01T00:00:00Z",
+      "prefer_long": true
+    },
+    {
+      "name": "amd",
+      "tier": "evaluation",
+      "key_env": "AMD_API_KEY",
+      "base_url": "https://developer.amd.com.cn/radeon/api/v1",
+      "model": "DeepSeek-V4.1-Flash-1214",
+      "rpm": 48,
+      "concurrency": 2
+    },
+    {
+      "name": "vultr",
+      "tier": "free",
+      "key_env": "VULTR_API_KEY",
+      "base_url": "https://api.vultrinference.com/v1",
+      "model": "deepseek-v4.1-flash-1214:free",
+      "rpm": 30,
+      "concurrency": 4,
+      "prefer_long": true
+    },
+    {
+      "name": "orca",
+      "tier": "free",
+      "key_env": "ORCA_API_KEY",
+      "base_url": "https://api.orcarouter.ai/v1",
+      "model": "deepseek/deepseek-v4.1-flash-1214-free",
+      "rpm": 10,
+      "concurrency": 1,
+      "max_request_bytes": 12000,
+      "daily_requests": 50,
+      "reset_timezone": "UTC",
+      "prefer_prefix_bytes": 4096,
+      "daily_reserve": 20
+    },
+    {
+      "name": "sandbase",
+      "tier": "free",
+      "key_env": "SANDBASE_API_KEY",
+      "base_url": "https://api.sandbase.ai/v1",
+      "model": "deepseek/deepseek-v4.1-flash-1214:free",
+      "rpm": 20,
+      "concurrency": 1,
+      "daily_requests": 200,
+      "reset_timezone": "UTC",
+      "backoff_seconds": 30,
+      "fallback_only": true
+    },
+    {
+      "name": "modelscope",
+      "tier": "evaluation",
+      "key_env": "MODELSCOPE_API_KEY",
+      "base_url": "https://api-inference.modelscope.cn/v1",
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "rpm": 3,
+      "concurrency": 1,
+      "windows": []
+    },
+    {
+      "name": "paid-deepseek",
+      "tier": "paid",
+      "key_env": "DEEPSEEK_API_KEY",
+      "base_url": "https://api.deepseek.com",
+      "model": "deepseek-flash",
+      "windows": [
+        "18:00-09:00",
+        "12:00-14:00"
+      ],
+      "rpm": 10,
+      "concurrency": 2,
+      "daily_requests": 20,
+      "max_output_tokens": 4096
+    },
+    {
+      "name": "paid-modelrun",
+      "tier": "paid",
+      "key_env": "OPENROUTER_API_KEY",
+      "base_url": "https://openrouter.ai/api/v1",
+      "model": "deepseek/deepseek-v4.1-flash-1214",
+      "openrouter_only": "modelrun/fp4",
+      "rpm": 10,
+      "concurrency": 2,
+      "daily_requests": 10,
+      "max_output_tokens": 4096
+    }
+  ]
+}
