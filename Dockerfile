@@ -1,9 +1,13 @@
-FROM golang:1.27.5-bookworm AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=secret,id=proxy_ca,target=/etc/ssl/certs/ca-certificates.crt go mod download
 COPY *.go ./
-RUN --mount=type=cache,target=/root/.cache/go-build CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/free-ds-gw . && mkdir /out/data
+ARG TARGETOS
+ARG TARGETARCH
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
+    go build -trimpath -ldflags="-s -w" -o /out/free-ds-gw . && mkdir /out/data
 
 FROM scratch
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/

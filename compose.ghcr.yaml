@@ -1,0 +1,15 @@
+services:
+  gateway:
+    image: ghcr.io/renaesop/free-ds-gw:${GATEWAY_TAG:-latest}
+    env_file: .env
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-8787}:8787"
+    volumes:
+      - quota:/data
+    restart: unless-stopped
+    stop_grace_period: 35s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+volumes:
+  quota:
