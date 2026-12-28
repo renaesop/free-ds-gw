@@ -1,0 +1,304 @@
+name: ARTEX nightly evaluation
+
+on:
+  schedule:
+    # 02:00 Asia/Shanghai (18:00 UTC previous day)
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+    inputs:
+      artex_ref:
+        description: 'ARTEX upstream git ref (branch, tag, or full commit SHA)'
+        required: false
+        default: 'main'
+      challenge_keys:
+        description: 'Comma-separated Juice Shop challenge keys (empty = all 20 core keys)'
+        required: false
+        default: ''
+      case_mode:
+        description: 'Task strategy: single combined task or one task per challenge'
+        required: false
+        type: choice
+        options: [single, per_case]
+        default: single
+      task_timeout_sec:
+        description: 'Overall/single-task timeout in seconds (60-9000)'
+        required: false
+        default: '3600'
+      case_timeout_sec:
+        description: 'Per-challenge timeout in seconds (60-3600)'
+        required: false
+        default: '300'
+      paid_daily_requests:
+        description: 'Optional paid-provider calendar-day gateway quota override (0 = keep config.json; resets at gateway timezone midnight)'
+        required: false
+        default: '0'
+      paid_rpm:
+        description: 'Optional paid-provider RPM override (0 = keep config.json value)'
+        required: false
+        default: '0'
+      allow_paid:
+        description: 'Allow free-ds-gw paid fallback providers (scheduled runs use repo variable ARTEX_NIGHTLY_ALLOW_PAID=true)'
+        required: false
+        type: boolean
+        default: false
+      fail_on_unsolved:
+        description: 'Fail the workflow when not all selected challenges are solved'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: artex-nightly
+  cancel-in-progress: false
+
+jobs:
+  nightly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Prepare environment
+        env:
+          INPUT_ARTEX_REF: ${{ inputs.artex_ref }}
+          INPUT_CHALLENGE_KEYS: ${{ inputs.challenge_keys }}
+          INPUT_CASE_MODE: ${{ inputs.case_mode }}
+          INPUT_TASK_TIMEOUT: ${{ inputs.task_timeout_sec }}
+          INPUT_CASE_TIMEOUT: ${{ inputs.case_timeout_sec }}
+          INPUT_PAID_DAILY_REQUESTS: ${{ inputs.paid_daily_requests }}
+          INPUT_PAID_RPM: ${{ inputs.paid_rpm }}
+          INPUT_ALLOW_PAID: ${{ inputs.allow_paid }}
+          INPUT_FAIL_ON_UNSOLVED: ${{ inputs.fail_on_unsolved }}
+          VARS_ALLOW_PAID: ${{ vars.ARTEX_NIGHTLY_ALLOW_PAID }}
+          SANDBASE_API_KEY: ${{ secrets.SANDBASE_API_KEY }}
+          AMD_API_KEY: ${{ secrets.AMD_API_KEY }}
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+          ORCA_API_KEY: ${{ secrets.ORCA_API_KEY }}
+          OPENFERENCE_API_KEY: ${{ secrets.OPENFERENCE_API_KEY }}
+          MODELSCOPE_API_KEY: ${{ secrets.MODELSCOPE_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p nightly-reports
+          chmod 0777 nightly-reports
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import secrets
+          import subprocess
+
+          env = os.environ
+
+          def clean(name: str, value: str | None) -> str:
+              value = value or ""
+              if any(ch in value for ch in ("\r", "\n", "\x00")):
+                  raise SystemExit(f"{name} contains a forbidden control character")
+              return value.strip()
+
+          def parse_int(name: str, value: str | None, default: int, lo: int, hi: int) -> int:
+              raw = clean(name, value) or str(default)
+              try:
+                  number = int(raw)
+              except ValueError:
+                  raise SystemExit(f"{name} must be an integer")
+              if number < lo or number > hi:
+                  raise SystemExit(f"{name} must be between {lo} and {hi}")
+              return number
+
+          def parse_bool(name: str, value: str | None, default: bool = False) -> bool:
+              raw = (clean(name, value) or str(default).lower()).lower()
+              if raw in {"1", "true", "yes", "on"}:
+                  return True
+              if raw in {"0", "false", "no", "off"}:
+                  return False
+              raise SystemExit(f"{name} must be true or false")
+
+          repo = "https://github.com/BaaRai/ARTEX.git"
+          ref = clean("artex_ref", env.get("INPUT_ARTEX_REF")) or "main"
+          if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}", ref) or ".." in ref:
+              raise SystemExit("artex_ref must be a simple branch, tag or 40-character commit SHA")
+
+          if re.fullmatch(r"[0-9a-f]{40}", ref):
+              revision = ref
+          else:
+              try:
+                  output = subprocess.check_output(["git", "ls-remote", repo], text=True, timeout=60)
+              except Exception as exc:
+                  raise SystemExit(f"could not resolve ARTEX ref {ref!r}: {exc}")
+              refs: dict[str, str] = {}
+              for line in output.splitlines():
+                  parts = line.split()
+                  if len(parts) == 2 and re.fullmatch(r"[0-9a-f]{40}", parts[0]):
+                      refs[parts[1]] = parts[0]
+              candidates = [
+                  f"refs/tags/{ref}^{{}}",
+                  f"refs/tags/{ref}",
+                  f"refs/heads/{ref}",
+                  ref,
+                  f"refs/{ref}",
+              ]
+              revision = next((refs[name] for name in candidates if name in refs), "")
+              if not revision:
+                  raise SystemExit(f"ARTEX ref {ref!r} was not found in {repo}")
+          raw_keys = clean("challenge_keys", env.get("INPUT_CHALLENGE_KEYS"))
+          if raw_keys == "" or raw_keys.lower() == "all":
+              keys: list[str] = []
+          else:
+              parts = [part.strip() for part in raw_keys.split(",")]
+              if any(not part for part in parts):
+                  raise SystemExit("challenge_keys contains an empty item")
+              keys = parts
+          if len(keys) != len(set(keys)):
+              raise SystemExit("challenge_keys contains duplicates")
+          for key in keys:
+              if not re.fullmatch(r"[A-Za-z0-9_]{1,80}", key):
+                  raise SystemExit(f"invalid challenge key: {key!r}")
+
+          default_keys_count = 20
+          case_mode = clean("case_mode", env.get("INPUT_CASE_MODE")) or "single"
+          if case_mode not in {"single", "per_case"}:
+              raise SystemExit("case_mode must be single or per_case")
+          task_timeout = parse_int("task_timeout_sec", env.get("INPUT_TASK_TIMEOUT"), 3600, 60, 10800)
+          case_timeout = parse_int("case_timeout_sec", env.get("INPUT_CASE_TIMEOUT"), 300, 60, 3600)
+          total_budget = 9000
+          if case_mode == "single" and task_timeout > total_budget:
+              raise SystemExit(f"single-task timeout {task_timeout}s exceeds the {total_budget}s evaluation budget")
+          if case_mode == "per_case":
+              count = len(keys) or default_keys_count
+              if count * case_timeout > total_budget:
+                  raise SystemExit(
+                      f"per_case budget {count}*{case_timeout}s exceeds the {total_budget}s evaluation budget"
+                  )
+
+          paid_daily_requests = parse_int("paid_daily_requests", env.get("INPUT_PAID_DAILY_REQUESTS"), 0, 0, 5000)
+          paid_rpm = parse_int("paid_rpm", env.get("INPUT_PAID_RPM"), 0, 0, 600)
+          event_name = env.get("GITHUB_EVENT_NAME", "")
+          if event_name == "workflow_dispatch":
+              allow_paid = parse_bool("allow_paid", env.get("INPUT_ALLOW_PAID"))
+          else:
+              allow_paid = parse_bool("vars.ARTEX_NIGHTLY_ALLOW_PAID", env.get("VARS_ALLOW_PAID"))
+          if not allow_paid and (paid_daily_requests > 0 or paid_rpm > 0):
+              raise SystemExit("paid_daily_requests/paid_rpm require allow_paid authorization")
+          fail_on_unsolved = parse_bool("fail_on_unsolved", env.get("INPUT_FAIL_ON_UNSOLVED"))
+
+          provider_names = [
+              "SANDBASE_API_KEY",
+              "AMD_API_KEY",
+              "VULTR_API_KEY",
+              "ORCA_API_KEY",
+              "OPENFERENCE_API_KEY",
+              "MODELSCOPE_API_KEY",
+              "DEEPSEEK_API_KEY",
+              "OPENROUTER_API_KEY",
+          ]
+          provider_keys = {name: clean(name, env.get(name)) for name in provider_names}
+          free_keys = {
+              name: provider_keys[name]
+              for name in ("SANDBASE_API_KEY", "AMD_API_KEY", "VULTR_API_KEY", "ORCA_API_KEY", "OPENFERENCE_API_KEY")
+          }
+          paid_keys = {name: provider_keys[name] for name in ("DEEPSEEK_API_KEY", "OPENROUTER_API_KEY")}
+          if not any(free_keys.values()) and not (allow_paid and any(paid_keys.values())):
+              raise SystemExit(
+                  "No usable upstream provider secret. Configure at least one of "
+                  "SANDBASE_API_KEY, AMD_API_KEY, VULTR_API_KEY, ORCA_API_KEY, OPENFERENCE_API_KEY, "
+                  "or enable allow_paid (workflow input or repository variable ARTEX_NIGHTLY_ALLOW_PAID=true) "
+                  "with DEEPSEEK_API_KEY/OPENROUTER_API_KEY."
+              )
+
+          if allow_paid:
+              config = json.loads(pathlib.Path("config.json").read_text(encoding="utf-8"))
+              config["allow_paid"] = True
+              for provider in config.get("providers", []):
+                  if provider.get("tier") != "paid":
+                      continue
+                  if paid_daily_requests > 0:
+                      provider["daily_requests"] = paid_daily_requests
+                  if paid_rpm > 0:
+                      provider["rpm"] = paid_rpm
+              pathlib.Path("nightly-config.json").write_text(
+                  json.dumps(config, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+              )
+              gateway_config = "./nightly-config.json"
+          else:
+              gateway_config = "./config.json"
+
+          values = {
+              "GATEWAY_API_KEY": secrets.token_hex(32),
+              "POSTGRES_USER": "artex",
+              "POSTGRES_PASSWORD": secrets.token_hex(24),
+              "POSTGRES_DB": "artex",
+              "ARTEX_ADMIN_PASSWORD": "Nightly-Eval-" + secrets.token_hex(12),
+              "GATEWAY_CONFIG": gateway_config,
+              "ARTEX_UPSTREAM_REPO": repo,
+              "ARTEX_UPSTREAM_REF": ref,
+              "ARTEX_REVISION": revision,
+              "ARTEX_VERSION": "nightly",
+              "EVAL_CASE_MODE": case_mode,
+              "EVAL_CHALLENGE_KEYS": ",".join(keys),
+              "EVAL_TASK_TIMEOUT_SEC": str(task_timeout),
+              "EVAL_CASE_TIMEOUT_SEC": str(case_timeout),
+              "EVAL_TOTAL_BUDGET_SEC": str(total_budget),
+              "EVAL_FAIL_ON_UNSOLVED": "true" if fail_on_unsolved else "false",
+          }
+          values.update(provider_keys)
+
+          for key, value in values.items():
+              if any(ch in value for ch in ("\r", "\n", "\x00")):
+                  raise SystemExit(f"{key} contains a forbidden control character")
+          for key in ("GATEWAY_API_KEY", "POSTGRES_PASSWORD", "ARTEX_ADMIN_PASSWORD"):
+              print(f"::add-mask::{values[key]}")
+          for value in provider_keys.values():
+              if value:
+                  print(f"::add-mask::{value}")
+          lines = [f"{key}={value}" for key, value in values.items()]
+          pathlib.Path(".env").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          pathlib.Path(".env").chmod(0o600)
+          print(
+              f"Prepared .env (artex_ref={ref}, revision={revision}, gateway_config={gateway_config}, "
+              f"case_mode={case_mode}, cases={len(keys) or default_keys_count}, "
+              f"free_providers={sum(1 for v in free_keys.values() if v)}, "
+              f"paid_providers={sum(1 for v in paid_keys.values() if v)}, allow_paid={allow_paid})"
+          )
+          PY
+
+      - name: Build evaluation stack (ARTEX ${{ inputs.artex_ref || 'main' }})
+        run: docker compose -f compose.nightly.yaml --profile evaluation build
+
+      - name: Start stack
+        run: docker compose -f compose.nightly.yaml up -d --no-build
+
+      - name: Run ARTEX evaluation
+        id: evaluate
+        run: |
+          set -euo pipefail
+          docker compose -f compose.nightly.yaml --profile evaluation run --rm --no-deps evaluator
+
+      - name: Show stack status and logs on failure
+        if: failure()
+        run: |
+          docker compose -f compose.nightly.yaml ps || true
+          docker compose -f compose.nightly.yaml logs --no-color --tail=200 artex gateway sut juice-shop evaluator 2>&1 \
+            | sed -E 's/(Setup token for the \/setup page: )[0-9A-Za-z]+/\1[REDACTED]/g' || true
+
+      - name: Upload nightly report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: artex-nightly-${{ github.run_id }}-${{ github.run_attempt }}
+          path: nightly-reports/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Stop and remove stack volumes
+        if: always()
+        run: docker compose -f compose.nightly.yaml down -v --remove-orphans || true
