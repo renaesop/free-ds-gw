@@ -56,6 +56,9 @@ concurrency:
 
 jobs:
   nightly:
+    # Free-provider keys (AMD/VULTR/ORCA/SANDBASE/OPENFERENCE) live in this
+    # GitHub Actions environment's secrets.
+    environment: nightly-build
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
