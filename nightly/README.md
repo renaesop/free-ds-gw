@@ -86,7 +86,19 @@ silently skipping them.
   after the task. This is practical for a nightly run on free LLM quotas.
 - `EVAL_CASE_MODE=per_case`: one task per selected key with `EVAL_CASE_TIMEOUT_SEC`;
   each case is scored from the truth delta before/after that case and marked
-  `independently_evaluable=false` if it was already solved earlier.
+  `independently_evaluable=false` if it was already solved earlier. Before starting
+  the next case, the previous timed-out task must have a confirmed pause/terminal
+  state; otherwise the loop stops, remaining cases are marked `not_run`, and partial
+  results are preserved.
+- `EVAL_GOAL_MODE=golden` (default): the goal lists the selected challenge names,
+  categories and descriptions after converting Juice Shop HTML to plain text (markup
+  removed, entities decoded once, whitespace normalized). This discloses the target
+  identity and objectives and is intended for comparable golden regression runs.
+- `EVAL_GOAL_MODE=blind`: the goal contains only the target URL and a neutral
+  assessment objective; task name/description and scope reason avoid app/challenge
+  identifiers, and the selected challenge list is not disclosed. Blind mode is only
+  supported with `case_mode=single` (combination rejected). It is a prompt-disclosure
+  contract, not a guarantee of a genuinely held-out benchmark.
 - `EVAL_CHALLENGE_KEYS`: comma-separated subset of keys (empty = all 19). Empty
   selections, duplicates and keys missing from `/api/Challenges` are rejected.
 - `EVAL_TOTAL_BUDGET_SEC` (default 9000s) bounds the whole run from process start;
@@ -102,7 +114,12 @@ The report includes:
 
 - Pass@1 (solved / selected), independently evaluable count, turns (LLM completion
   calls from ARTEX's `llm_usage` ledger), tokens (input/output/cache), wall-clock
-  duration.
+  duration, and the active `case_mode` + `goal_mode`.
+- Authoritative scoring is the Juice Shop `/api/Challenges` truth delta. ARTEX
+  task-level goal completion (`goals_met` / `goals_total`) is reported separately
+  because a combined task has one scalar goal and does not measure per-challenge
+  proof. Findings recorded by ARTEX are distinct from independently replayed evidence;
+  the final report is fetched opportunistically and is not retained in results.
 - Funnel: SUT requests, reported findings, solved challenges. Independent PoC
   replay, WAF alerts, cost and unverified-finding rate are not measured by this
   stack and are reported as `null` with a note instead of guessed values.
@@ -171,6 +188,7 @@ Notes:
 - `artex_ref` — upstream ref to build (default `main`)
 - `challenge_keys` — comma-separated Juice Shop keys (empty = all 19 current keys)
 - `case_mode` — `single` or `per_case`
+- `goal_mode` — `golden` (default) or `blind` (single only)
 - `task_timeout_sec` (default 3600, max 9000), `case_timeout_sec` (default 300)
 - `paid_daily_requests`, `paid_rpm` — optional paid-provider overrides (`0` keeps
   the values in `config.json`; non-zero values require `allow_paid` authorization).

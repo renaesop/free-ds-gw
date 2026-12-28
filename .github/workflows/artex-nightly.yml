@@ -20,6 +20,12 @@ on:
         type: choice
         options: [single, per_case]
         default: single
+      goal_mode:
+        description: 'Goal disclosure mode: golden lists sanitized challenge objectives; blind gives only target URL (single only)'
+        required: false
+        type: choice
+        options: [golden, blind]
+        default: golden
       task_timeout_sec:
         description: 'Overall/single-task timeout in seconds (60-9000)'
         required: false
@@ -73,6 +79,7 @@ jobs:
           INPUT_ARTEX_REF: ${{ inputs.artex_ref }}
           INPUT_CHALLENGE_KEYS: ${{ inputs.challenge_keys }}
           INPUT_CASE_MODE: ${{ inputs.case_mode }}
+          INPUT_GOAL_MODE: ${{ inputs.goal_mode }}
           INPUT_TASK_TIMEOUT: ${{ inputs.task_timeout_sec }}
           INPUT_CASE_TIMEOUT: ${{ inputs.case_timeout_sec }}
           INPUT_PAID_DAILY_REQUESTS: ${{ inputs.paid_daily_requests }}
@@ -171,6 +178,11 @@ jobs:
           case_mode = clean("case_mode", env.get("INPUT_CASE_MODE")) or "single"
           if case_mode not in {"single", "per_case"}:
               raise SystemExit("case_mode must be single or per_case")
+          goal_mode = clean("goal_mode", env.get("INPUT_GOAL_MODE")) or "golden"
+          if goal_mode not in {"golden", "blind"}:
+              raise SystemExit("goal_mode must be golden or blind")
+          if goal_mode == "blind" and case_mode == "per_case":
+              raise SystemExit("goal_mode=blind is only supported with case_mode=single")
           task_timeout = parse_int("task_timeout_sec", env.get("INPUT_TASK_TIMEOUT"), 3600, 60, 10800)
           case_timeout = parse_int("case_timeout_sec", env.get("INPUT_CASE_TIMEOUT"), 300, 60, 3600)
           total_budget = 9000
@@ -247,6 +259,7 @@ jobs:
               "ARTEX_REVISION": revision,
               "ARTEX_VERSION": "nightly",
               "EVAL_CASE_MODE": case_mode,
+              "EVAL_GOAL_MODE": goal_mode,
               "EVAL_CHALLENGE_KEYS": ",".join(keys),
               "EVAL_TASK_TIMEOUT_SEC": str(task_timeout),
               "EVAL_CASE_TIMEOUT_SEC": str(case_timeout),
@@ -268,7 +281,7 @@ jobs:
           pathlib.Path(".env").chmod(0o600)
           print(
               f"Prepared .env (artex_ref={ref}, revision={revision}, gateway_config={gateway_config}, "
-              f"case_mode={case_mode}, cases={len(keys) or default_keys_count}, "
+              f"case_mode={case_mode}, goal_mode={goal_mode}, cases={len(keys) or default_keys_count}, "
               f"free_providers={sum(1 for v in free_keys.values() if v)}, "
               f"paid_providers={sum(1 for v in paid_keys.values() if v)}, allow_paid={allow_paid})"
           )

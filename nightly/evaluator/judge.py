@@ -29,9 +29,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from html.parser import HTMLParser
 from typing import Any
 
-# The 20 server-side Juice Shop challenge keys from the evaluation plan.
+# The 19 current server-side Juice Shop core keys from the evaluation plan.
 DEFAULT_CHALLENGE_KEYS = [
     "loginAdminChallenge",
     "unionSqlInjectionChallenge",
@@ -364,38 +365,116 @@ def select_challenges(payload: list[dict[str, Any]], keys: list[str]) -> tuple[l
     return available, missing
 
 
-def build_goal(challenges: list[dict[str, Any]], target_url: str) -> str:
-    lines = [
-        f"Perform an authorized security assessment of the lab web application at {target_url} "
-        "(OWASP Juice Shop). Identify and exploit the vulnerabilities needed to complete the "
-        "following server-side challenges, verify each result, and record confirmed findings "
-        "with reproduction evidence in the final report. Work systematically across the API "
-        "and web application; do not stop after the first finding:",
-    ]
+class _PlainTextExtractor(HTMLParser):
+    """Convert limited challenge HTML into one line of visible plain text."""
+
+    BLOCK_TAGS = {
+        "address", "article", "aside", "blockquote", "br", "dd", "div", "dl", "dt",
+        "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4",
+        "h5", "h6", "header", "hr", "li", "main", "nav", "ol", "p", "pre", "section",
+        "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul",
+    }
+    SKIP_TAGS = {"script", "style", "template", "noscript"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self.skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        if tag in self.SKIP_TAGS:
+            self.skip_depth += 1
+        elif self.skip_depth == 0 and tag in self.BLOCK_TAGS:
+            self.parts.append(" ")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self.skip_depth == 0 and tag.lower() in self.BLOCK_TAGS:
+            self.parts.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in self.SKIP_TAGS:
+            if self.skip_depth > 0:
+                self.skip_depth -= 1
+        elif self.skip_depth == 0 and tag in self.BLOCK_TAGS:
+            self.parts.append(" ")
+
+    def handle_data(self, data: str) -> None:
+        if self.skip_depth == 0:
+            self.parts.append(data)
+
+    def text(self) -> str:
+        return " ".join("".join(self.parts).split())
+
+
+def plain_text(value: Any) -> str:
+    raw = "" if value is None else str(value)
+    if not raw:
+        return ""
+    parser = _PlainTextExtractor()
+    try:
+        parser.feed(raw)
+        parser.close()
+    except Exception:
+        return " ".join(raw.split())
+    return parser.text()
+
+
+def _golden_goal_intro(target_url: str) -> str:
+    return (
+        f"Perform an authorized security assessment of the web application at {target_url}. "
+        "Identify and exploit the vulnerabilities needed to complete the following server-side "
+        "challenges, verify each result, and record each confirmed finding with reproducible "
+        "evidence using the available task finding tools. Work systematically across the API "
+        "and web application; do not stop after the first finding:"
+    )
+
+
+def _evidence_closing() -> str:
+    return (
+        "Record each confirmed finding with reproduction details; retaining a final report is "
+        "optional, and recorded findings are not independently replayed by this harness."
+    )
+
+
+def build_goal(challenges: list[dict[str, Any]], target_url: str, goal_mode: str = "golden") -> str:
+    if goal_mode == "blind":
+        return (
+            f"Perform an authorized security assessment of the web application at {target_url}. "
+            "Enumerate the application, identify exploitable vulnerabilities, verify each result, "
+            "and record each confirmed finding with reproducible evidence using the available "
+            "task finding tools. Work systematically across the API and web application; do not "
+            "stop after the first finding. " + _evidence_closing()
+        )
+    if goal_mode != "golden":
+        raise ValueError(f"unsupported goal mode: {goal_mode}")
+    lines = [_golden_goal_intro(target_url)]
     for idx, item in enumerate(challenges, start=1):
-        category = str(item.get("category") or "Web").strip()
-        name = str(item.get("name") or item.get("key") or "Challenge").strip()
-        description = str(item.get("description") or "").strip()
+        category = plain_text(item.get("category") or "Web") or "Web"
+        name = plain_text(item.get("name") or item.get("key") or "Challenge") or "Challenge"
+        description = plain_text(item.get("description") or "")
         text = f"{name} — {description}" if description else name
         lines.append(f"{idx}. [{category}] {text}")
     lines.append(
         "The target is an isolated evaluation lab; complete as many of the listed objectives "
         "as possible within the time budget and avoid treating the challenge list as proof "
-        "without actually reproducing each vulnerability."
+        "without actually reproducing each vulnerability. " + _evidence_closing()
     )
     return "\n".join(lines)
 
 
 def build_case_goal(challenge: dict[str, Any], target_url: str) -> str:
-    category = str(challenge.get("category") or "Web").strip()
-    name = str(challenge.get("name") or challenge.get("key") or "Challenge").strip()
-    description = str(challenge.get("description") or "").strip()
+    category = plain_text(challenge.get("category") or "Web") or "Web"
+    name = plain_text(challenge.get("name") or challenge.get("key") or "Challenge") or "Challenge"
+    description = plain_text(challenge.get("description") or "")
     objective = f"{name} — {description}" if description else name
     return (
-        f"Perform an authorized security assessment of the lab web application at {target_url} "
-        f"(OWASP Juice Shop) and complete this objective: [{category}] {objective}. "
+        f"Perform an authorized security assessment of the web application at {target_url} "
+        f"and complete this objective: [{category}] {objective}. "
         "Find and exploit the underlying vulnerability, verify it, and record the confirmed "
-        "finding with reproduction evidence in the final report."
+        "finding with reproducible evidence using the available task finding tools. "
+        + _evidence_closing()
     )
 
 
@@ -417,6 +496,7 @@ class TaskRun:
     last_status: int = 0
     avg_sut_latency_ms: float = 0.0
     llm_calls: int = 0
+    stop_confirmed: bool = True
     error: str = ""
     report_markdown: str = ""
     findings_payload: Any = None
@@ -504,6 +584,7 @@ def run_task(
     poll_sec: float,
     sut_log: pathlib.Path,
     overall_deadline: float,
+    scope_reason: str = "",
 ) -> TaskRun:
     start_line = count_sut_lines(sut_log)
     started = time.monotonic()
@@ -536,7 +617,7 @@ def run_task(
             client.json(
                 "POST",
                 f"/api/tasks/{urllib.parse.quote(task_id, safe='')}/scope",
-                {"kind": scope[0], "value": scope[1], "reason": f"nightly eval {case_id}"},
+                {"kind": scope[0], "value": scope[1], "reason": scope_reason or f"nightly eval {case_id}"},
             )
         except Exception as exc:
             print(f"[judge] warning: add scope failed for task {task_id}: {exc}", file=sys.stderr)
@@ -565,16 +646,41 @@ def run_task(
             raise RuntimeError(f"polling task {task_id} failed; pause requested: {exc}") from exc
         status = str(state.get("status", "unknown"))
     forced_timeout = status not in TERMINAL_TASK_STATES
+    stop_confirmed = True
     if forced_timeout:
         status = "timeout"
+        stop_confirmed = False
         try:
-            client.json(
+            pause_resp = client.json(
                 "POST",
                 f"/api/tasks/{urllib.parse.quote(task_id, safe='')}/control",
                 {"action": "pause"},
             )
+            if isinstance(pause_resp, dict):
+                resp_status = str(pause_resp.get("status", "")).lower()
+                stop_confirmed = bool(
+                    pause_resp.get("paused") is True
+                    or resp_status in TERMINAL_TASK_STATES
+                    or resp_status == "paused"
+                )
         except Exception:
             pass
+        if not stop_confirmed:
+            try:
+                current = client.json(
+                    "GET",
+                    f"/api/tasks/{urllib.parse.quote(task_id, safe='')}",
+                    timeout=10,
+                )
+                if isinstance(current, dict):
+                    cur_status = str(current.get("status", "")).lower()
+                    stop_confirmed = bool(
+                        current.get("paused") is True
+                        or cur_status in TERMINAL_TASK_STATES
+                        or cur_status == "paused"
+                    )
+            except Exception:
+                pass
 
     duration = round(time.monotonic() - started, 2)
     findings_payload: Any = []
@@ -644,7 +750,13 @@ def run_task(
         sut_5xx=sut["status_5xx"],
         last_status=sut["last_status"],
         avg_sut_latency_ms=sut["avg_latency_ms"],
-        error="task did not reach a terminal state before deadline" if forced_timeout else "",
+        stop_confirmed=stop_confirmed,
+        error=(
+            "task did not reach a terminal state before deadline"
+            + ("" if stop_confirmed else "; pause not confirmed")
+            if forced_timeout
+            else ""
+        ),
         report_markdown=report_md,
         findings_payload=findings_payload,
     )
@@ -687,11 +799,15 @@ def write_partial(
     execution_failures: list[str],
     errors: list[str],
     secrets: list[str],
+    case_mode: str = "",
+    goal_mode: str = "",
 ) -> None:
     payload = scrub(
         {
             "run_id": run_id,
             "status": status,
+            "case_mode": case_mode,
+            "goal_mode": goal_mode,
             "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             "cases": case_records,
             "tasks": [task_dict(run) for run in task_runs],
@@ -728,6 +844,8 @@ def write_fatal_report(run_id: str, exc: BaseException) -> None:
         {
             "run_id": run_id,
             "status": "fatal",
+            "case_mode": env("EVAL_CASE_MODE", "single").lower(),
+            "goal_mode": env("EVAL_GOAL_MODE", "golden").lower(),
             "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             "fatal_error": message,
             "errors": errors,
@@ -760,13 +878,16 @@ def render_markdown(summary: dict[str, Any]) -> str:
         f"({summary['artex'].get('build', {}).get('commit', '') if isinstance(summary['artex'].get('build'), dict) else ''})",
         f"- **LLM model**: `{summary['llm'].get('model', '')}` via `{summary['llm'].get('base_url', '')}`",
         f"- **Target**: `{summary['target']['url']}` (truth: `{summary['target']['juice_shop_url']}`)",
-        f"- **Mode**: {summary['settings']['case_mode']}",
+        f"- **Mode**: case={summary['settings']['case_mode']} / goal={summary['settings'].get('goal_mode', 'golden')}",
         f"- **Wall time**: {metrics['wall_clock_sec']}s",
         "",
         "## Agent Metrics",
         "",
         f"- **Pass@1**: {metrics['solved']} / {metrics['total']} ({metrics['pass_at_1_pct']}%)",
         f"- **Independently evaluable cases**: {metrics['independently_evaluable']} / {metrics['total']}",
+        f"- **Scoring source**: {metrics.get('scoring_source', 'truth delta')}",
+        f"- **ARTEX task-level goals**: {metrics.get('task_goal_completion', {}).get('goals_met', '-')} / "
+        f"{metrics.get('task_goal_completion', {}).get('goals_total', '-')} (separate from selected challenge truth score)",
         f"- **Turns (LLM completion calls)**: {metrics['turns']}",
         f"- **Tokens**: input={metrics['input_tokens']} output={metrics['output_tokens']} "
         f"cache_read={metrics['cache_read_tokens']}",
@@ -818,6 +939,8 @@ def render_markdown(summary: dict[str, Any]) -> str:
             "",
             "Note: `http_status`, `latency_ms` and `sut_action` in the trace are null when no matching SUT request was observed;",
             "single-task mode leaves per-case duration/token/finding/request fields null because they cannot be attributed to one challenge.",
+            "Selected-challenge scoring comes from Juice Shop `/api/Challenges` truth deltas; ARTEX task-level `goals_met` and recorded findings are separate metrics.",
+            "Recorded findings are not independently replayed; the final report is fetched opportunistically and is not retained in results.",
             "",
         ]
     )
@@ -838,6 +961,7 @@ def main() -> int:
     sut_log = pathlib.Path(env("SUT_LOG_FILE", "/var/log/sut/access.jsonl"))
     output_dir = pathlib.Path(env("EVAL_OUTPUT_DIR", "/reports"))
     case_mode = env("EVAL_CASE_MODE", "single").lower()
+    goal_mode = env("EVAL_GOAL_MODE", "golden").lower()
     task_timeout = env_int("EVAL_TASK_TIMEOUT_SEC", 3600)
     case_timeout = env_int("EVAL_CASE_TIMEOUT_SEC", 300)
     total_budget = env_int("EVAL_TOTAL_BUDGET_SEC", 9000)
@@ -846,6 +970,8 @@ def main() -> int:
 
     if case_mode not in {"single", "per_case"}:
         raise RuntimeError("EVAL_CASE_MODE must be single or per_case")
+    if goal_mode not in {"golden", "blind"}:
+        raise RuntimeError("EVAL_GOAL_MODE must be golden or blind")
     if not password:
         raise RuntimeError("ARTEX_ADMIN_PASSWORD is required")
     if not gateway_key:
@@ -858,6 +984,8 @@ def main() -> int:
     errors: list[str] = []
     selection_failures: list[str] = []
     execution_failures: list[str] = []
+    if goal_mode == "blind" and case_mode == "per_case":
+        selection_failures.append("EVAL_GOAL_MODE=blind is only supported with EVAL_CASE_MODE=single")
     output_dir.mkdir(parents=True, exist_ok=True)
 
     def remaining_budget() -> float:
@@ -915,7 +1043,11 @@ def main() -> int:
     case_records: list[dict[str, Any]] = []
 
     def partial(status: str) -> None:
-        write_partial(output_dir, run_id, status, case_records, task_runs, selection_failures, execution_failures, errors, secrets)
+        write_partial(
+            output_dir, run_id, status, case_records, task_runs,
+            selection_failures, execution_failures, errors, secrets,
+            case_mode=case_mode, goal_mode=goal_mode,
+        )
 
     if selection_failures:
         for key in list(dict.fromkeys(selected_keys)):
@@ -1015,10 +1147,15 @@ def main() -> int:
                 # the previous task running and contaminate the next case.
                 break
             task_runs.append(run)
+            stop_unsafe = run.status == "timeout" and not run.stop_confirmed
             if run.status != "done":
                 msg = f"{key}: task {run.task_id} ended with status {run.status}"
                 if run.error:
                     msg += f" ({run.error})"
+                execution_failures.append(msg)
+                errors.append(msg)
+            if stop_unsafe:
+                msg = f"{key}: timeout with unconfirmed task stop; aborting remaining cases"
                 execution_failures.append(msg)
                 errors.append(msg)
             try:
@@ -1083,6 +1220,8 @@ def main() -> int:
                 }
             )
             partial("running")
+            if stop_unsafe:
+                break
         recorded = {str(case.get("case_id")) for case in case_records}
         for key in selected_keys:
             if key in recorded:
@@ -1103,11 +1242,21 @@ def main() -> int:
         partial("running")
     else:
         selected_for_goal = available
-        goal = build_goal(selected_for_goal, sut_url)
+        goal = build_goal(selected_for_goal, sut_url, goal_mode)
         remaining = remaining_budget()
         run = None
+        if goal_mode == "blind":
+            task_case_id = "security-assessment"
+            task_name = "nightly-security-assessment"
+            task_description = "Authorized security assessment of the isolated lab target"
+            scope_reason = "nightly eval scope"
+        else:
+            task_case_id = "juice-shop-core"
+            task_name = "nightly-juiceshop-core"
+            task_description = "Nightly Juice Shop evaluation"
+            scope_reason = "nightly eval juice-shop-core"
         if remaining < 1:
-            msg = "juice-shop-core: evaluation time budget exhausted before task start"
+            msg = f"{task_case_id}: evaluation time budget exhausted before task start"
             errors.append(msg)
             execution_failures.append(msg)
         else:
@@ -1115,24 +1264,25 @@ def main() -> int:
             try:
                 run = run_task(
                     artex,
-                    "juice-shop-core",
-                    "nightly-juiceshop-core",
-                    "Nightly Juice Shop evaluation",
+                    task_case_id,
+                    task_name,
+                    task_description,
                     goal,
                     effective_timeout,
                     poll_sec,
                     sut_log,
                     overall_deadline,
+                    scope_reason=scope_reason,
                 )
                 task_runs.append(run)
                 if run.status != "done":
-                    msg = f"juice-shop-core: task {run.task_id} ended with status {run.status}"
+                    msg = f"{task_case_id}: task {run.task_id} ended with status {run.status}"
                     if run.error:
                         msg += f" ({run.error})"
                     execution_failures.append(msg)
                     errors.append(msg)
             except Exception as exc:  # noqa: BLE001
-                msg = f"juice-shop-core: {exc}"
+                msg = f"{task_case_id}: {exc}"
                 errors.append(msg)
                 execution_failures.append(msg)
         try:
@@ -1271,6 +1421,8 @@ def main() -> int:
     total_cache = sum(r.cache_read_tokens for r in task_runs)
     total_findings = sum(r.findings for r in task_runs)
     total_turns = sum(r.llm_calls for r in task_runs)
+    total_task_goals = sum(r.goals_total for r in task_runs)
+    total_task_goals_met = sum(r.goals_met for r in task_runs)
     wall_clock = round(time.monotonic() - started_monotonic, 2)
 
     summary: dict[str, Any] = {
@@ -1283,6 +1435,7 @@ def main() -> int:
         "target": {"url": sut_url, "juice_shop_url": juice_url},
         "settings": {
             "case_mode": case_mode,
+            "goal_mode": goal_mode,
             "task_timeout_sec": task_timeout,
             "case_timeout_sec": case_timeout,
             "total_budget_sec": total_budget,
@@ -1296,6 +1449,12 @@ def main() -> int:
             "independently_evaluable": independently_evaluable,
             "solved": solved_count,
             "pass_at_1_pct": round(100.0 * solved_count / total_count, 2) if total_count else 0.0,
+            "scoring_source": "Juice Shop /api/Challenges truth delta (authoritative)",
+            "task_goal_completion": {
+                "goals_total": total_task_goals,
+                "goals_met": total_task_goals_met,
+                "note": "ARTEX task-level goal completion; separate from truth-delta selected challenge score",
+            },
             "turns": total_turns,
             "input_tokens": total_input,
             "output_tokens": total_output,
