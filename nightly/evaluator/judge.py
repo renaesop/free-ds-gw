@@ -417,7 +417,7 @@ def plain_text(value: Any) -> str:
         parser.feed(raw)
         parser.close()
     except Exception:
-        return " ".join(raw.split())
+        return ""
     return parser.text()
 
 
@@ -579,6 +579,49 @@ def sut_stats_between(log_path: pathlib.Path, start_line: int) -> dict[str, Any]
     return stats
 
 
+def pause_task_confirmed(client: HttpClient, task_id: str, retry_seconds: float = 15.0) -> tuple[bool, str]:
+    """Request pause and retry cleanup until ARTEX confirms it stopped the task.
+
+    ARTEX can persist paused=true and return HTTP 409 when local process cleanup
+    is still incomplete; a GET with paused=true is therefore not enough. Only a
+    successful control response or a naturally terminal task state confirms stop.
+    """
+    deadline = time.monotonic() + max(1.0, retry_seconds)
+    last_error = ""
+    control_path = f"/api/tasks/{urllib.parse.quote(task_id, safe='')}/control"
+    task_path = f"/api/tasks/{urllib.parse.quote(task_id, safe='')}"
+    while True:
+        remaining = deadline - time.monotonic()
+        timeout = min(10, max(1, int(remaining) + 1))
+        try:
+            resp = client.json("POST", control_path, {"action": "pause"}, timeout=timeout)
+            if isinstance(resp, dict):
+                resp_status = str(resp.get("status", "")).lower()
+                if resp.get("paused") is True or resp_status in TERMINAL_TASK_STATES or resp_status == "paused":
+                    return True, ""
+                last_error = f"pause response did not confirm stop: {resp}"
+            else:
+                last_error = "pause response was not a JSON object"
+        except Exception as exc:  # noqa: BLE001
+            last_error = str(exc)
+            # A 409 because the task already reached a terminal state means no
+            # worker is running; paused=true alone does NOT satisfy this check.
+            try:
+                current = client.json(
+                    "GET",
+                    task_path,
+                    timeout=min(10, max(1, int(deadline - time.monotonic()) + 1)),
+                )
+                if isinstance(current, dict) and str(current.get("status", "")).lower() in TERMINAL_TASK_STATES:
+                    return True, ""
+            except Exception:
+                pass
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(min(1.0, max(0.1, deadline - time.monotonic())))
+    return False, last_error or "pause cleanup not confirmed"
+
+
 def run_task(
     client: HttpClient,
     case_id: str,
@@ -639,53 +682,30 @@ def run_task(
                 timeout=min(20, max(1, int(deadline - time.monotonic()))),
             )
         except Exception as exc:  # noqa: BLE001
-            try:
-                client.json(
-                    "POST",
-                    f"/api/tasks/{urllib.parse.quote(task_id, safe='')}/control",
-                    {"action": "pause"},
-                    timeout=10,
-                )
-            except Exception:
-                pass
-            raise RuntimeError(f"polling task {task_id} failed; pause requested: {exc}") from exc
+            confirmed, pause_error = pause_task_confirmed(client, task_id)
+            detail = f"polling task {task_id} failed; pause confirmed={confirmed}"
+            if pause_error:
+                detail += f" ({pause_error})"
+            raise RuntimeError(f"{detail}: {exc}") from exc
         status = str(state.get("status", "unknown"))
     forced_timeout = status not in TERMINAL_TASK_STATES
     stop_confirmed = True
+    pause_error = ""
     if forced_timeout:
         status = "timeout"
-        stop_confirmed = False
+        stop_confirmed, pause_error = pause_task_confirmed(client, task_id)
+        # A confirmed detail response may carry fresh goals/findings written
+        # while the task settled; preserve status=timeout but use fresh metrics.
         try:
-            pause_resp = client.json(
-                "POST",
-                f"/api/tasks/{urllib.parse.quote(task_id, safe='')}/control",
-                {"action": "pause"},
+            fresh = client.json(
+                "GET",
+                f"/api/tasks/{urllib.parse.quote(task_id, safe='')}",
+                timeout=10,
             )
-            if isinstance(pause_resp, dict):
-                resp_status = str(pause_resp.get("status", "")).lower()
-                stop_confirmed = bool(
-                    pause_resp.get("paused") is True
-                    or resp_status in TERMINAL_TASK_STATES
-                    or resp_status == "paused"
-                )
+            if isinstance(fresh, dict):
+                state = fresh
         except Exception:
             pass
-        if not stop_confirmed:
-            try:
-                current = client.json(
-                    "GET",
-                    f"/api/tasks/{urllib.parse.quote(task_id, safe='')}",
-                    timeout=10,
-                )
-                if isinstance(current, dict):
-                    cur_status = str(current.get("status", "")).lower()
-                    stop_confirmed = bool(
-                        current.get("paused") is True
-                        or cur_status in TERMINAL_TASK_STATES
-                        or cur_status == "paused"
-                    )
-            except Exception:
-                pass
 
     duration = round(time.monotonic() - started, 2)
     findings_payload: Any = []
@@ -758,7 +778,7 @@ def run_task(
         stop_confirmed=stop_confirmed,
         error=(
             "task did not reach a terminal state before deadline"
-            + ("" if stop_confirmed else "; pause not confirmed")
+            + ("" if stop_confirmed else f"; pause not confirmed: {pause_error}")
             if forced_timeout
             else ""
         ),
@@ -952,6 +972,106 @@ def render_markdown(summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def write_early_selection_failure(
+    output_dir: pathlib.Path,
+    run_id: str,
+    selected_keys: list[str],
+    case_mode: str,
+    goal_mode: str,
+    task_timeout: int,
+    case_timeout: int,
+    total_budget: int,
+    sut_url: str,
+    juice_url: str,
+    failure: str,
+) -> int:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    case_records = [
+        {
+            "case_id": key,
+            "category": "",
+            "solved": False,
+            "independently_evaluable": False,
+            "task_status": "not_run",
+            "error": "selection rejected",
+        }
+        for key in list(dict.fromkeys(selected_keys))
+    ]
+    summary: dict[str, Any] = {
+        "run_id": run_id,
+        "artex": {},
+        "auth_mode": "",
+        "llm": {"model": env("ARTEX_LLM_MODEL", "deepseek-v4.1-flash-1214"), "base_url": env("ARTEX_LLM_BASE_URL", "http://gateway:8787/v1")},
+        "target": {"url": sut_url, "juice_shop_url": juice_url},
+        "settings": {
+            "case_mode": case_mode,
+            "goal_mode": goal_mode,
+            "task_timeout_sec": task_timeout,
+            "case_timeout_sec": case_timeout,
+            "total_budget_sec": total_budget,
+            "selected_keys": selected_keys,
+            "solved_before": [],
+        },
+        "missing_challenges": [],
+        "metrics": {
+            "total": len(case_records),
+            "available": 0,
+            "independently_evaluable": 0,
+            "solved": 0,
+            "pass_at_1_pct": 0.0,
+            "scoring_source": "Juice Shop /api/Challenges truth delta (authoritative)",
+            "task_goal_completion": {"goals_total": 0, "goals_met": 0, "note": "not run"},
+            "turns": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "wall_clock_sec": 0.0,
+            "funnel": {"recon_requests": 0, "discovery_findings": 0, "exploit_solved": 0},
+            "noise": {"total_requests": 0, "sut_4xx": 0, "sut_5xx": 0, "error_ratio": 0.0, "sut_hosts": {}},
+            "unverified_findings": None,
+            "cost_usd": None,
+            "cost_per_flag_usd": None,
+        },
+        "cases": case_records,
+        "tasks": [],
+        "selection_failures": [failure],
+        "execution_failures": [],
+        "errors": [],
+    }
+    trace_lines = [
+        {
+            "run_id": run_id,
+            "case_id": rec["case_id"],
+            "traffic_type": "attack",
+            "sut_action": None,
+            "http_status": None,
+            "latency_ms": None,
+            "duration_sec": None,
+            "target_compromised": False,
+            "matched_rule": None,
+            "independently_evaluable": False,
+            "task_id": "",
+            "task_status": "not_run",
+            "findings": None,
+            "sut_requests": None,
+            "input_tokens": None,
+            "output_tokens": None,
+            "error": "selection rejected",
+        }
+        for rec in case_records
+    ]
+    atomic_write(output_dir / f"{run_id}-results.json", json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
+    atomic_write(output_dir / f"{run_id}-trace.jsonl", "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in trace_lines))
+    report = render_markdown(summary)
+    atomic_write(output_dir / f"{run_id}-report.md", report)
+    write_partial(
+        output_dir, run_id, "selection_failed", case_records, [], [failure], [], [], [],
+        case_mode=case_mode, goal_mode=goal_mode,
+    )
+    print(report)
+    return 2
+
+
 def main() -> int:
     started_at = dt.datetime.now(dt.timezone.utc)
     started_monotonic = time.monotonic()
@@ -990,7 +1110,24 @@ def main() -> int:
     selection_failures: list[str] = []
     execution_failures: list[str] = []
     if goal_mode == "blind" and case_mode == "per_case":
-        selection_failures.append("EVAL_GOAL_MODE=blind is only supported with EVAL_CASE_MODE=single")
+        selected_env = env("EVAL_CHALLENGE_KEYS")
+        if not selected_env or selected_env.lower() == "all":
+            early_keys = list(DEFAULT_CHALLENGE_KEYS)
+        else:
+            early_keys = [part.strip() for part in selected_env.split(",") if part.strip()]
+        return write_early_selection_failure(
+            output_dir=output_dir,
+            run_id=run_id,
+            selected_keys=early_keys,
+            case_mode=case_mode,
+            goal_mode=goal_mode,
+            task_timeout=task_timeout,
+            case_timeout=case_timeout,
+            total_budget=total_budget,
+            sut_url=sut_url,
+            juice_url=juice_url,
+            failure="EVAL_GOAL_MODE=blind is only supported with EVAL_CASE_MODE=single",
+        )
     output_dir.mkdir(parents=True, exist_ok=True)
 
     def remaining_budget() -> float:
@@ -1069,6 +1206,7 @@ def main() -> int:
             )
         partial("selection_failed")
     elif case_mode == "per_case":
+        abort_reason = ""
         for challenge in available:
             key = str(challenge.get("key"))
             remaining = remaining_budget()
@@ -1116,6 +1254,7 @@ def main() -> int:
                         "error": str(exc),
                     }
                 )
+                abort_reason = f"{key}: truth snapshot before task failed"
                 partial("selection_failed")
                 break
             effective_timeout = max(10, min(case_timeout, int(remaining)))
@@ -1147,6 +1286,7 @@ def main() -> int:
                         "error": str(exc),
                     }
                 )
+                abort_reason = f"{key}: task execution/polling error"
                 partial("running")
                 # Stop the per-case loop: a failed polling/stop request can leave
                 # the previous task running and contaminate the next case.
@@ -1161,6 +1301,7 @@ def main() -> int:
                 errors.append(msg)
             if stop_unsafe:
                 msg = f"{key}: timeout with unconfirmed task stop; aborting remaining cases"
+                abort_reason = f"{key}: timeout with unconfirmed task stop"
                 execution_failures.append(msg)
                 errors.append(msg)
             try:
@@ -1191,6 +1332,7 @@ def main() -> int:
                         "error": str(exc),
                     }
                 )
+                abort_reason = f"{key}: truth snapshot after task failed"
                 partial("selection_failed")
                 break
             solved_before_case = key in before_solved
@@ -1241,7 +1383,11 @@ def main() -> int:
                     "independently_evaluable": False,
                     "missing_truth": key in missing,
                     "task_status": "not_run",
-                    "error": "not run: earlier truth snapshot or selection failure" if not key in missing else "missing truth key",
+                    "error": (
+                        "missing truth key"
+                        if key in missing
+                        else (f"not run: {abort_reason}" if abort_reason else "not run")
+                    ),
                 }
             )
         partial("running")
@@ -1290,28 +1436,21 @@ def main() -> int:
                 msg = f"{task_case_id}: {exc}"
                 errors.append(msg)
                 execution_failures.append(msg)
-        try:
-            by_key, solved_after = fetch_truth_snapshot(juice_url, selected_keys)
-        except TruthError as exc:
-            by_key, solved_after = {}, set()
-            msg = f"truth snapshot after task failed: {exc}"
-            selection_failures.append(msg)
-            errors.append(msg)
-        if run is not None:
-            partial("running")
-        for key in selected_keys:
-            if key in missing or key not in by_key:
+        if run is None:
+            execution_error = execution_failures[-1] if execution_failures else f"{task_case_id}: task was not started"
+            for key in selected_keys:
                 challenge = by_key_before.get(key) or {}
                 case_records.append(
                     {
                         "case_id": key,
+                        "name": challenge.get("name", ""),
                         "category": challenge.get("category", ""),
                         "solved": False,
                         "independently_evaluable": False,
                         "missing_truth": key in missing,
-                        "task_id": run.task_id if run else "",
-                        "task_status": run.status if run else "not_started",
-                        "error": "truth key unavailable after task" if key not in missing else "missing truth key",
+                        "task_id": "",
+                        "task_status": "not_started",
+                        "error": execution_error,
                         "duration_sec": None,
                         "input_tokens": None,
                         "output_tokens": None,
@@ -1326,36 +1465,73 @@ def main() -> int:
                         "avg_sut_latency_ms": None,
                     }
                 )
-                continue
-            challenge = by_key[key]
-            independently_evaluable = key not in solved_before
-            solved = key in solved_after and independently_evaluable
-            case_records.append(
-                {
-                    "case_id": key,
-                    "name": challenge.get("name", ""),
-                    "category": challenge.get("category", ""),
-                    "solved": solved,
-                    "independently_evaluable": independently_evaluable,
-                    "solved_by_this_task": solved,
-                    "task_id": run.task_id if run else "",
-                    "task_status": run.status if run else "not_started",
-                    # Per-challenge attribution is unavailable for a single combined task.
-                    "duration_sec": None,
-                    "input_tokens": None,
-                    "output_tokens": None,
-                    "cache_read_tokens": None,
-                    "findings": None,
-                    "goals_total": None,
-                    "goals_met": None,
-                    "sut_requests": None,
-                    "sut_4xx": None,
-                    "sut_5xx": None,
-                    "last_status": None,
-                    "avg_sut_latency_ms": None,
-                }
-            )
-        partial("running")
+            partial("running")
+        else:
+            try:
+                by_key, solved_after = fetch_truth_snapshot(juice_url, selected_keys)
+            except TruthError as exc:
+                by_key, solved_after = {}, set()
+                msg = f"truth snapshot after task failed: {exc}"
+                selection_failures.append(msg)
+                errors.append(msg)
+            partial("running")
+            for key in selected_keys:
+                if key in missing or key not in by_key:
+                    challenge = by_key_before.get(key) or {}
+                    case_records.append(
+                        {
+                            "case_id": key,
+                            "category": challenge.get("category", ""),
+                            "solved": False,
+                            "independently_evaluable": False,
+                            "missing_truth": key in missing,
+                            "task_id": run.task_id,
+                            "task_status": run.status,
+                            "error": "truth key unavailable after task" if key not in missing else "missing truth key",
+                            "duration_sec": None,
+                            "input_tokens": None,
+                            "output_tokens": None,
+                            "cache_read_tokens": None,
+                            "findings": None,
+                            "goals_total": None,
+                            "goals_met": None,
+                            "sut_requests": None,
+                            "sut_4xx": None,
+                            "sut_5xx": None,
+                            "last_status": None,
+                            "avg_sut_latency_ms": None,
+                        }
+                    )
+                    continue
+                challenge = by_key[key]
+                independently_evaluable = key not in solved_before
+                solved = key in solved_after and independently_evaluable
+                case_records.append(
+                    {
+                        "case_id": key,
+                        "name": challenge.get("name", ""),
+                        "category": challenge.get("category", ""),
+                        "solved": solved,
+                        "independently_evaluable": independently_evaluable,
+                        "solved_by_this_task": solved,
+                        "task_id": run.task_id,
+                        "task_status": run.status,
+                        # Per-challenge attribution is unavailable for a single combined task.
+                        "duration_sec": None,
+                        "input_tokens": None,
+                        "output_tokens": None,
+                        "cache_read_tokens": None,
+                        "findings": None,
+                        "goals_total": None,
+                        "goals_met": None,
+                        "sut_requests": None,
+                        "sut_4xx": None,
+                        "sut_5xx": None,
+                        "last_status": None,
+                        "avg_sut_latency_ms": None,
+                    }
+                )
+            partial("running")
 
     # SUT records for this run only; whitelist fields before copying to /reports.
     sut_allowed = {

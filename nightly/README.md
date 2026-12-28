@@ -88,7 +88,9 @@ silently skipping them.
   each case is scored from the truth delta before/after that case and marked
   `independently_evaluable=false` if it was already solved earlier. Before starting
   the next case, the previous timed-out task must have a confirmed pause/terminal
-  state; otherwise the loop stops, remaining cases are marked `not_run`, and partial
+  state; ARTEX HTTP 409 cleanup responses are retried within a bounded deadline
+  (`paused=true` alone is not enough), and if cleanup remains unconfirmed the loop
+  stops, remaining cases are marked `not_run` with the actual reason, and partial
   results are preserved.
 - `EVAL_GOAL_MODE=golden` (default): the goal lists the selected challenge names,
   categories and descriptions after converting Juice Shop HTML to plain text (markup
