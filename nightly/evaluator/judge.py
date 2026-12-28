@@ -469,10 +469,15 @@ def build_case_goal(challenge: dict[str, Any], target_url: str) -> str:
     name = plain_text(challenge.get("name") or challenge.get("key") or "Challenge") or "Challenge"
     description = plain_text(challenge.get("description") or "")
     objective = f"{name} — {description}" if description else name
-    return (
+    sentence = (
         f"Perform an authorized security assessment of the web application at {target_url} "
-        f"and complete this objective: [{category}] {objective}. "
-        "Find and exploit the underlying vulnerability, verify it, and record the confirmed "
+        f"and complete this objective: [{category}] {objective}"
+    )
+    if not sentence.endswith((".", "!", "?")):
+        sentence += "."
+    return (
+        sentence
+        + " Find and exploit the underlying vulnerability, verify it, and record the confirmed "
         "finding with reproducible evidence using the available task finding tools. "
         + _evidence_closing()
     )
