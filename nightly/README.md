@@ -217,21 +217,39 @@ orphan `reports` branch with GitHub Pages (Actions deployment mode):
 - Pages build output: `index.html`, `history.json`, `history/YYYY.json`,
   `runs/...` copied from the branch.
 
-The public projection is an explicit allowlist (`nightly/public_report.py`). It
-never copies raw logs, paths, request URIs, hostnames, IPs, arbitrary error
-text, raw truth snapshots, or credentials. HTML output is escaped and no
-untrusted strings are inserted into scripts. Raw artifact downloads remain in
-the Actions artifact for short-term diagnosis only; do not treat a public-repo
-artifact as private.
+The public projection is an explicit allowlist (`nightly/public_report.py`).
+The Actions artifact is built on the evaluation runner as a strictly allowlisted
+public bundle (`summary.json`, `detailed-report.json`, `index.html`) from
+`nightly-public/`; raw evaluation directories, diagnostics, logs, truth
+snapshots and evaluator output are **never uploaded** and are not printed to the
+public Actions log. The archive job validates the downloaded bundle
+(regular files only, exact allowlisted names, size limits, rejects symlinks and
+extra files), validates the summary and detail schemas, and re-renders the run
+HTML from the validated object. The public allowlist uses trusted catalogs for
+models and Juice Shop challenge keys, requires a real `sha256:` target digest,
+derives `evaluation_run_id` from trusted workflow context, restricts enum
+fields, escapes HTML, and never inserts untrusted strings into scripts.
+
+Scoring is the truth-delta (newly solved) count, requiring complete
+before/after truth snapshots and full selected-key coverage; pre-solved
+challenges are not credited. Invalid/not-run evidence cannot claim a pass rate,
+does not count in trends, and breaks trend lines at gaps. Archive/schema/
+projection failures produce sanitized status-only placeholder records; the
+archive job picks the exact evaluation attempt artifact (including
+archive-only reruns) and binds metadata to that attempt. Missing-artifact
+placeholders use the trusted workflow/evaluation start timestamp and the
+Actions summary focuses the newly archived record.
 
 Workflow behavior in `.github/workflows/artex-nightly.yml`:
 
 1. `nightly` keeps `contents: read`, records `evaluation_run_id`,
    `workflow-meta.json`, target image digest and evaluator exit code, preserves
-   the original evaluation failure status, and best-effort generates the local
-   detailed report. `workflow-meta.json` records identity, versions, mode,
-   budgets, selected keys, model, allow_paid, target digest and a hash of the
-   effective gateway policy file (never secrets).
+   the original evaluation failure status, and projects the public-safe bundle
+   from `nightly-reports/` into `nightly-public/`. Raw evaluator stdout is
+   retained only in the ephemeral runner log; failure handling prints service
+   status only, not raw container logs. `workflow-meta.json` records identity,
+   versions, mode, budgets, selected keys, model, allow_paid, target digest and
+   a hash of the effective gateway policy file (never secrets).
 2. `archive` runs on default-branch `schedule`/`workflow_dispatch` for
    non-cancelled runs even when evaluation exits 4/fails. It runs on a separate
    runner without the `nightly-build` environment secrets. It selects the
@@ -268,15 +286,25 @@ State dimensions are kept separate:
   attempt 1; rerun attempts are shown in a separate section. Summaries missing
   required metadata are marked `metadata_incomplete`, excluded from baselines
   and never grouped with complete runs.
+- Eligibility is recomputed from validated provenance on load; stored
+  eligibility flags are ignored. Typed booleans are required, `allow_paid`
+  and scoring version are part of metadata completeness, valid `final` scores
+  require confirmed stop/completed task counts, and only attempt 1 enters
+  default baselines/trends.
 - Baselines use the previous 14 same-strict-group eligible scheduled runs in a
   28-day window, minimum 7 samples, median; the current run is excluded.
+  Alert thresholds use full-precision medians and Decimal comparisons;
+  per-run 5xx ratios are medians of individual ratios, not ratios of medians.
   Initial alerts: pass-rate drop ≥10 pp, tokens or turns ≥25% above median,
   4xx+5xx ratio +10 pp with ≥100 requests, 5xx ratio +10 pp separately,
   target reset/invalid evidence/report failure immediately. A second
   consecutive same-direction breach is escalated in the Actions step summary
-  and site (alerts do not block CI). The default baseline excludes execution
-  failures (e.g. exit 4 timeouts), while score-eligible fixed-budget outcomes
-  remain visible with their timeout/exit markers.
+  and site (alerts do not block CI); alert continuity includes failed
+  observations even though baseline sampling remains healthy-only. The default
+  baseline excludes execution failures (e.g. exit 4 timeouts), while
+  score-eligible fixed-budget outcomes remain visible with their timeout/exit
+  markers. The latest-comparable lookup strictly matches the config/SHA group
+  and returns none when no previous eligible run exists.
 
 Local test commands:
 

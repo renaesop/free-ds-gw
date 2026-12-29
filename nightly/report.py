@@ -22,6 +22,9 @@ import urllib.parse
 from typing import Any
 
 SCHEMA_VERSION = "1.0.0"
+MAX_TRAFFIC_WINDOW_SEC = 12 * 3600
+MAX_BUCKETS = 96
+MAX_PHASES = 48
 
 
 def load_json(path: pathlib.Path) -> Any:
@@ -309,6 +312,7 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
     parsed_log = parse_log(log_path)
 
     # --- challenge status (tri-state truth) ---
+    metrics = results.get("metrics") if isinstance(results.get("metrics"), dict) else {}
     cases = []
     for c in results.get("cases", []):
         key = str(c.get("case_id"))
@@ -333,7 +337,8 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
                 "after_solved": after,
                 "evaluator_solved": evaluator_solved,
                 "newly_solved": newly_solved,
-                "solved_in_run": after,
+                "solved_in_run": newly_solved,
+                "observed_solved_after": after,
                 "provisional": bool(c.get("provisional")) if "provisional" in c else None,
                 "independently_evaluable": bool(c.get("independently_evaluable")),
                 "attribution": "unavailable" if results.get("settings", {}).get("case_mode") == "single" else "per_case",
@@ -347,11 +352,31 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
             c["attribution"] = str(t.get("attribution") or c["attribution"])
             if "provisional" in t:
                 c["provisional"] = bool(t.get("provisional"))
-    solved_cases = [c for c in cases if c.get("solved_in_run") is True]
-    unknown_cases = [c for c in cases if c.get("solved_in_run") is None]
-    evidence_available = bool(truth.get("after")) and len(unknown_cases) == 0 and len(cases) > 0
+    solved_cases = [c for c in cases if c.get("newly_solved") is True]
+    unknown_cases = [c for c in cases if c.get("newly_solved") is None]
+    setting_keys = [
+        str(k) for k in (results.get("settings", {}).get("selected_keys") or [])
+        if isinstance(k, str)
+    ]
+    case_keys = [c.get("key") for c in cases]
+    coverage_complete = (
+        not setting_keys
+        or (len(case_keys) == len(set(case_keys)) and set(case_keys) == set(setting_keys))
+    )
+    evidence_available = (
+        bool(truth.get("before"))
+        and bool(truth.get("after"))
+        and len(cases) > 0
+        and coverage_complete
+        and len(unknown_cases) == 0
+        and all(c.get("before_solved") is not None and c.get("after_solved") is not None for c in cases)
+    )
     selected = len(cases)
     solved = len(solved_cases)
+    raw_scoring_status = metrics.get("scoring_status")
+    score_status = raw_scoring_status if raw_scoring_status in {"final", "provisional", "invalid", "not_run"} else ("invalid" if not evidence_available else "unknown")
+    target_reset_value = results.get("target_reset") if "target_reset" in results else metrics.get("target_reset")
+    claims_allowed = evidence_available and score_status in {"final", "provisional"} and target_reset_value is not True
     categories: dict[str, dict[str, int]] = {}
     for c in cases:
         cat = c.get("category") or "Uncategorized"
@@ -420,63 +445,80 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
 
     started_dt = parse_ts(results.get("started_at"))
     finished_dt = parse_ts(results.get("finished_at"))
+    if started_dt is not None:
+        started_dt = started_dt.astimezone(dt.timezone.utc)
+        window_start = started_dt - dt.timedelta(minutes=5)
+        if finished_dt is not None:
+            finished_dt = finished_dt.astimezone(dt.timezone.utc)
+            window_end = finished_dt + dt.timedelta(minutes=5)
+        else:
+            window_end = window_start + dt.timedelta(seconds=MAX_TRAFFIC_WINDOW_SEC)
+        if (window_end - window_start).total_seconds() > MAX_TRAFFIC_WINDOW_SEC:
+            window_end = window_start + dt.timedelta(seconds=MAX_TRAFFIC_WINDOW_SEC)
+        records_sorted = [r for r in records_sorted if window_start <= r["_ts_obj"] <= window_end]
+    elif records_sorted:
+        window_start = records_sorted[0]["_ts_obj"]
+        window_end = window_start + dt.timedelta(seconds=MAX_TRAFFIC_WINDOW_SEC)
+        records_sorted = [r for r in records_sorted if r["_ts_obj"] <= window_end]
+    else:
+        window_start = window_end = None
     buckets: list[dict[str, Any]] = []
     phases: list[dict[str, Any]] = []
     if traffic_source == "filtered_sut_access" and records_sorted:
+        bucket_span = 900
         anchor = records_sorted[0]["_ts_obj"]
         last_dt = records_sorted[-1]["_ts_obj"]
-        bucket_span = 900
-        n_buckets = max(1, int((last_dt - anchor).total_seconds() // bucket_span) + 1)
-        for i in range(n_buckets):
-            bstart = anchor + dt.timedelta(seconds=i * bucket_span)
-            bend = bstart + dt.timedelta(seconds=bucket_span)
-            buckets.append(
-                {
-                    "index": i + 1,
-                    "start": iso(bstart),
-                    "end": iso(bend),
-                    "label": bstart.strftime("%H:%M"),
-                    "requests": 0,
-                    "2xx": 0,
-                    "3xx": 0,
-                    "4xx": 0,
-                    "5xx": 0,
-                    "other": 0,
-                }
-            )
+        n_buckets = min(MAX_BUCKETS, max(1, int((last_dt - anchor).total_seconds() // bucket_span) + 1))
+        buckets = [
+            {
+                "index": i + 1,
+                "start": iso(anchor + dt.timedelta(seconds=i * bucket_span)),
+                "end": iso(anchor + dt.timedelta(seconds=(i + 1) * bucket_span)),
+                "label": (anchor + dt.timedelta(seconds=i * bucket_span)).strftime("%H:%M"),
+                "requests": 0,
+                "2xx": 0,
+                "3xx": 0,
+                "4xx": 0,
+                "5xx": 0,
+                "other": 0,
+            }
+            for i in range(n_buckets)
+        ]
         for r in records_sorted:
-            ts = r["_ts_obj"]
-            elapsed = (ts - anchor).total_seconds()
-            idx = int(elapsed // bucket_span)
-            if elapsed < 0:
-                idx = 0
-            if idx >= len(buckets):
-                idx = len(buckets) - 1
+            elapsed = (r["_ts_obj"] - anchor).total_seconds()
+            idx = max(0, min(n_buckets - 1, int(elapsed // bucket_span)))
             code = r.get("_status_int") or 0
             cls = status_class(code) if code > 0 else "other"
             buckets[idx]["requests"] += 1
             buckets[idx][cls] += 1
-    if started_dt and records_sorted:
-        anchor_phase = started_dt
-        last_dt = records_sorted[-1]["_ts_obj"]
-        n_phases = max(1, int(max(0.0, (last_dt - anchor_phase).total_seconds()) // 1800) + 1)
-        for i in range(n_phases):
-            pstart = anchor_phase + dt.timedelta(seconds=i * 1800)
-            pend = pstart + dt.timedelta(seconds=1800)
-            subset = [r for r in records_sorted if pstart <= r["_ts_obj"] < pend]
-            if not subset:
-                continue
-            ep = collections.Counter(sanitize_endpoint(r.get("uri") or "") or "(empty)" for r in subset).most_common(5)
+    if records_sorted:
+        anchor_phase = started_dt if started_dt is not None else records_sorted[0]["_ts_obj"]
+        phase_span = 1800
+        phase_data: dict[int, dict[str, Any]] = {}
+        for r in records_sorted:
+            idx = max(0, min(MAX_PHASES - 1, int((r["_ts_obj"] - anchor_phase).total_seconds() // phase_span)))
+            entry = phase_data.setdefault(idx, {"requests": 0, "4xx": 0, "5xx": 0, "endpoints": collections.Counter()})
+            entry["requests"] += 1
+            code = r.get("_status_int") or 0
+            cls = status_class(code) if code > 0 else "other"
+            if cls == "4xx":
+                entry["4xx"] += 1
+            elif cls == "5xx":
+                entry["5xx"] += 1
+            entry["endpoints"][sanitize_endpoint(r.get("uri") or "") or "(empty)"] += 1
+        for idx in sorted(phase_data):
+            pstart = anchor_phase + dt.timedelta(seconds=idx * phase_span)
+            entry = phase_data[idx]
             phases.append(
                 {
-                    "index": i + 1,
+                    "index": idx + 1,
                     "start": iso(pstart),
-                    "end": iso(pend),
-                    "label": f"{i*30}–{(i+1)*30} min",
-                    "requests": len(subset),
-                    "4xx": sum(1 for r in subset if status_class(r.get("_status_int") or 0) == "4xx"),
-                    "5xx": sum(1 for r in subset if status_class(r.get("_status_int") or 0) == "5xx"),
-                    "top_endpoints": [{"endpoint": k, "count": v} for k, v in ep],
+                    "end": iso(pstart + dt.timedelta(seconds=phase_span)),
+                    "label": f"{idx*30}–{(idx+1)*30} min",
+                    "requests": entry["requests"],
+                    "4xx": entry["4xx"],
+                    "5xx": entry["5xx"],
+                    "top_endpoints": [{"endpoint": k, "count": v} for k, v in entry["endpoints"].most_common(5)],
                 }
             )
 
@@ -724,7 +766,7 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
     else:
         ledger_status_agg = safe_number(metrics.get("ledger_status")) if False else None
     ledger_collected_values = [str(t.get("ledger_collected_at")) for t in tasks if isinstance(t, dict) and t.get("ledger_collected_at")]
-    solved_score = solved if evidence_available else None
+    solved_score = solved if claims_allowed else None
     return {
         "label": label,
         "run": {
@@ -756,13 +798,14 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
             "solved_before": truth["before"]["count"] if truth.get("before") else None,
             "solved_after": truth["after"]["count"] if truth.get("after") else None,
             "newly_solved": solved_score,
-            "observed_solved_after": solved,
+            "observed_solved_after": sum(1 for c in cases if c.get("observed_solved_after") is True),
             "unknown_truth": len(unknown_cases),
             "evidence_available": evidence_available,
-            "pass_rate": round(solved / selected, 6) if evidence_available and selected else None,
-            "pass_rate_pct": round(100.0 * solved / selected, 2) if evidence_available and selected else None,
+            "claims_allowed": claims_allowed,
+            "pass_rate": round(solved / selected, 6) if claims_allowed and selected else None,
+            "pass_rate_pct": round(100.0 * solved / selected, 2) if claims_allowed and selected else None,
             "evaluator_scoring_status": metrics.get("scoring_status"),
-            "status": (metrics.get("scoring_status") if evidence_available else "invalid") or ("invalid" if not evidence_available else None),
+            "status": score_status if evidence_available else "invalid",
             "categories": categories,
         },
         "execution": {
@@ -873,7 +916,12 @@ def comparison_block(primary: dict[str, Any], baseline: dict[str, Any]) -> dict[
     common_keys = sorted(set(p_cases) & set(b_cases))
     only_primary = sorted(set(p_cases) - set(b_cases))
     only_baseline = sorted(set(b_cases) - set(p_cases))
-    both_valid = bool(p_score.get("evidence_available")) and bool(b_score.get("evidence_available"))
+    both_valid = (
+        bool(p_score.get("evidence_available"))
+        and bool(b_score.get("evidence_available"))
+        and p_score.get("status") in {"final", "provisional"}
+        and b_score.get("status") in {"final", "provisional"}
+    )
     p_common_solved = sorted(k for k in common_keys if p_cases[k].get("solved_in_run") is True)
     b_common_solved = sorted(k for k in common_keys if b_cases[k].get("solved_in_run") is True)
     added = sorted(set(p_common_solved) - set(b_common_solved))

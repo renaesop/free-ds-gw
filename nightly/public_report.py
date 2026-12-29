@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import collections
 import datetime as dt
+from decimal import Decimal
 import hashlib
 import html
 import json
@@ -43,13 +44,14 @@ except Exception:  # pragma: no cover - import failure is surfaced when projecti
 SUMMARY_SCHEMA_VERSION = 1
 PUBLIC_DETAIL_SCHEMA_VERSION = "1.0.0"
 SCORING_VERSION = "truth-delta-v1"
+SCORING_VERSIONS = {SCORING_VERSION}
+MODELS = {"deepseek-v4.1-flash-1214"}
 DEFAULT_EVENT = "schedule"
 SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9_]{1,80}$")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
 SAFE_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SAFE_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
-SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,80}$")
-SAFE_TARGET_DIGEST_RE = re.compile(r"^(?:sha256:[0-9a-f]{64}|[A-Za-z0-9._/-]{1,120}(?:@sha256:[0-9a-f]{64})?)$")
+TARGET_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}/[A-Za-z0-9_.-]{1,100}$")
 SAFE_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
 SAFE_ENUM_RE = re.compile(r"^[a-z0-9_]{1,48}$")
@@ -106,6 +108,16 @@ CONFIDENCES = {"high", "medium", "low"}
 EVENTS = {"schedule", "workflow_dispatch", "other"}
 SCORING_STATUSES = {"final", "provisional", "invalid", "not_run", "unknown"}
 TRUTH_STATUSES = {"ok", "unavailable", "stale_fallback", "target_reset", "not_available", "unknown"}
+WORKFLOW_CONCLUSIONS = {"success", "failure", "cancelled", "skipped", "unknown"}
+FAILURE_REASONS = {
+    "artifact_missing", "artifact_incomplete", "artifact_validation_error", "artifact_invalid",
+    "artifact_identity_mismatch", "missing_results", "ambiguous_results", "results_parse_error",
+    "results_projection_error", "report_projection_failed",
+}
+EXCLUSION_REASONS = {
+    "truth_evidence_missing", "target_reset", "target_down", "stop_not_confirmed",
+    "task_not_done", "not_run",
+} | FAILURE_REASONS
 TASK_STATUSES = {"done", "timeout", "error", "target_down", "paused", "cancelled", "not_run", "unknown"}
 
 PUBLIC_LIMITATIONS = [
@@ -211,9 +223,18 @@ def safe_keys(value: Any) -> list[str]:
         return []
     out: list[str] = []
     for item in value:
-        if isinstance(item, str) and SAFE_KEY_RE.fullmatch(item) and item not in out:
+        if isinstance(item, str) and item in CHALLENGES and item not in out:
             out.append(item)
     return out
+
+
+def normalize_target_digest(value: Any) -> str | None:
+    """Accept only a genuine sha256 digest, optionally prefixed by an image ref."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    match = re.search(r"(?:^|@)(sha256:[0-9a-f]{64})$", value)
+    return match.group(1) if match else None
 
 
 def suite_hash(keys: list[str]) -> str:
@@ -250,9 +271,10 @@ def meta_safe(meta_path: pathlib.Path) -> dict[str, Any]:
     out["goal_mode"] = raw.get("goal_mode") if raw.get("goal_mode") in {"golden", "blind"} else None
     out["selected_keys"] = safe_keys(raw.get("selected_keys"))
     out["allow_paid"] = norm_bool(raw.get("allow_paid"))
-    out["model"] = raw.get("model") if isinstance(raw.get("model"), str) and SAFE_MODEL_RE.fullmatch(raw.get("model")) else None
-    out["target_digest"] = safe_hash_or_none(raw.get("target_digest"), SAFE_TARGET_DIGEST_RE)
+    out["model"] = raw.get("model") if isinstance(raw.get("model"), str) and raw.get("model") in MODELS else None
+    out["target_digest"] = normalize_target_digest(raw.get("target_digest"))
     out["gateway_policy_hash"] = safe_hash_or_none(raw.get("gateway_policy_hash"))
+    out["scoring_version"] = raw.get("scoring_version") if raw.get("scoring_version") in SCORING_VERSIONS else None
     return out
 
 
@@ -265,7 +287,7 @@ def determine_case_states(report_primary: dict[str, Any], raw_results: dict[str,
     raw_cases = raw_results.get("cases") if isinstance(raw_results, dict) and isinstance(raw_results.get("cases"), list) else []
     raw_by_key: dict[str, dict[str, Any]] = {}
     for c in raw_cases:
-        if isinstance(c, dict) and isinstance(c.get("case_id"), str) and SAFE_KEY_RE.fullmatch(c["case_id"]):
+        if isinstance(c, dict) and isinstance(c.get("case_id"), str) and c["case_id"] in CHALLENGES:
             raw_by_key[c["case_id"]] = c
     selected: list[str] = []
     states: dict[str, str] = {}
@@ -274,7 +296,7 @@ def determine_case_states(report_primary: dict[str, Any], raw_results: dict[str,
         if not isinstance(c, dict):
             continue
         key = c.get("key")
-        if not isinstance(key, str) or not SAFE_KEY_RE.fullmatch(key):
+        if not isinstance(key, str) or key not in CHALLENGES:
             continue
         if key in states:
             continue
@@ -366,19 +388,26 @@ def fallback_summary(
         traffic_available=False,
         report_generated=report_generated,
         failure_reason=failure_reason,
+        scoring_version=meta.get("scoring_version") or SCORING_VERSION,
     )
     return summary
 
 
 REQUIRED_METADATA_FIELDS = (
     "framework_sha", "artex_sha", "target_digest", "model", "gateway_policy_hash",
-    "case_mode", "goal_mode", "task_timeout_sec", "case_timeout_sec", "total_budget_sec",
-    "scoring_version",
+    "allow_paid", "case_mode", "goal_mode", "task_timeout_sec", "case_timeout_sec",
+    "total_budget_sec", "scoring_version",
 )
 
 
 def summary_metadata_complete(summary: dict[str, Any]) -> bool:
+    if summary.get("event") not in {"schedule", "workflow_dispatch"}:
+        return False
     if not summary.get("selected_keys"):
+        return False
+    if summary.get("model") not in MODELS or summary.get("scoring_version") not in SCORING_VERSIONS:
+        return False
+    if not isinstance(summary.get("target_digest"), str) or not TARGET_DIGEST_RE.fullmatch(summary.get("target_digest")):
         return False
     for field in REQUIRED_METADATA_FIELDS:
         if summary.get(field) is None:
@@ -387,31 +416,36 @@ def summary_metadata_complete(summary: dict[str, Any]) -> bool:
 
 
 def base_summary(**kwargs: Any) -> dict[str, Any]:
-    keys = kwargs.get("selected_keys") or []
+    selected_keys = safe_keys(kwargs.get("selected_keys") or [])
     case_mode = kwargs.get("case_mode")
     goal_mode = kwargs.get("goal_mode")
     event = kwargs.get("event")
     event = event if event in EVENTS else "other"
     workflow_run_id = str(kwargs["workflow_run_id"]) if kwargs.get("workflow_run_id") and str(kwargs["workflow_run_id"]).isdigit() else None
     run_attempt = norm_int(kwargs.get("run_attempt"), 1, 1000) or 1
-    evaluation_run_id = kwargs.get("evaluation_run_id")
-    if not isinstance(evaluation_run_id, str) or not SAFE_ID_RE.fullmatch(evaluation_run_id):
-        evaluation_run_id = f"workflow-{workflow_run_id or 'unknown'}-{run_attempt}"
+    if workflow_run_id is not None:
+        # Run identity is derived from trusted workflow context, never from artifact text.
+        evaluation_run_id = f"gh-{workflow_run_id}-{run_attempt}"
+    else:
+        evaluation_run_id = kwargs.get("evaluation_run_id")
+        if not isinstance(evaluation_run_id, str) or not SAFE_ID_RE.fullmatch(evaluation_run_id):
+            evaluation_run_id = f"workflow-unknown-{run_attempt}"
     started_at = norm_timestamp(kwargs.get("started_at"))
     finished_at = norm_timestamp(kwargs.get("finished_at"))
     report_path = kwargs.get("report_path")
     if not isinstance(report_path, str) or not re.fullmatch(r"runs/\d{4}/\d{2}/[A-Za-z0-9._-]{1,160}/", report_path):
         report_path = None
-    selected = norm_int(kwargs.get("selected"), 0, 10000) or 0
-    available = norm_int(kwargs.get("available"), 0, 10000) or 0
-    evaluable = norm_int(kwargs.get("evaluable"), 0, 10000) or 0
-    newly_solved = norm_int(kwargs.get("newly_solved"), 0, selected) if kwargs.get("newly_solved") is not None else None
-    pass_rate = norm_num(kwargs.get("pass_rate"), 6) if kwargs.get("pass_rate") is not None else None
-    if pass_rate is not None and not (0.0 <= pass_rate <= 1.0):
-        pass_rate = None
+    selected = len(selected_keys)
+    available = min(norm_int(kwargs.get("available"), 0, 10000) or 0, selected) if selected else 0
+    evaluable = min(norm_int(kwargs.get("evaluable"), 0, 10000) or 0, selected) if selected else 0
     status = kwargs.get("scoring_status") if kwargs.get("scoring_status") in SCORING_STATUSES else "unknown"
     truth_status = kwargs.get("truth_snapshot_status") if kwargs.get("truth_snapshot_status") in TRUTH_STATUSES else "unknown"
-    task_counts = {}
+    stopped = norm_bool(kwargs.get("stopping_confirmed"))
+    target_down = norm_bool(kwargs.get("target_down"))
+    target_reset = norm_bool(kwargs.get("target_reset"))
+    if target_reset is True and status in {"final", "provisional"}:
+        status = "invalid"
+    task_counts: dict[str, int] = {}
     raw_counts = kwargs.get("task_status_counts") or {}
     if isinstance(raw_counts, dict):
         for k, v in raw_counts.items():
@@ -419,33 +453,38 @@ def base_summary(**kwargs: Any) -> dict[str, Any]:
                 iv = norm_int(v, 0, 100000)
                 if iv is not None and iv > 0:
                     task_counts[k] = iv
-    selected_keys = safe_keys(keys)
-    case_states = kwargs.get("case_states") if isinstance(kwargs.get("case_states"), dict) else {}
-    clean_states = {k: (case_states.get(k) if case_states.get(k) in {"solved", "unsolved", "unknown", "not_run"} else "unknown") for k in selected_keys}
-    solved_keys = [k for k in safe_keys(kwargs.get("solved_keys")) if k in selected_keys]
-    exclusion = sorted({r for r in (kwargs.get("exclusion_reasons") or []) if isinstance(r, str) and SAFE_ENUM_RE.fullmatch(r)})
+    raw_states = kwargs.get("case_states") if isinstance(kwargs.get("case_states"), dict) else {}
+    clean_states = {
+        k: (raw_states.get(k) if raw_states.get(k) in {"solved", "unsolved", "unknown", "not_run"} else "unknown")
+        for k in selected_keys
+    }
+    solved_from_states = [k for k in selected_keys if clean_states.get(k) == "solved"]
+    supplied_new = norm_int(kwargs.get("newly_solved"), 0, selected) if kwargs.get("newly_solved") is not None else None
+
+    claim_allowed = (
+        (status == "final" and truth_status == "ok" and stopped is True)
+        or (status == "provisional" and truth_status in {"ok", "stale_fallback"})
+    )
+    claim_allowed = claim_allowed and target_reset is not True and selected > 0
+    if claim_allowed and any(clean_states.get(k) in {"unknown", "not_run"} for k in selected_keys):
+        claim_allowed = False
+    if claim_allowed and (supplied_new is None or supplied_new != len(solved_from_states)):
+        claim_allowed = False
+    if claim_allowed:
+        newly_solved: int | None = len(solved_from_states)
+        pass_rate: float | None = round(newly_solved / selected, 6) if selected else None
+        solved_keys = solved_from_states
+    else:
+        newly_solved = None
+        pass_rate = None
+        solved_keys = []
+        clean_states = {k: "unknown" for k in selected_keys}
+
+    exclusion = sorted({r for r in (kwargs.get("exclusion_reasons") or []) if isinstance(r, str) and r in EXCLUSION_REASONS})
     exit_code = norm_int(kwargs.get("exit_code"), 0, 255)
-    workflow_conclusion = kwargs.get("workflow_conclusion") if isinstance(kwargs.get("workflow_conclusion"), str) and SAFE_ENUM_RE.fullmatch(kwargs.get("workflow_conclusion")) else None
-    stopped = norm_bool(kwargs.get("stopping_confirmed"))
-    target_down = norm_bool(kwargs.get("target_down"))
-    target_reset = norm_bool(kwargs.get("target_reset"))
-    evidence_complete = status == "final" and truth_status == "ok"
-    valid_score = evidence_complete and selected > 0 and newly_solved is not None and pass_rate is not None and target_reset is not True and stopped is not False and bool(solved_keys is not None)
-    score_eligible = valid_score and stopped is True and available > 0
-    baseline_reasons: list[str] = []
-    if event != "schedule":
-        baseline_reasons.append("not_scheduled")
-    if not valid_score:
-        baseline_reasons.append("score_not_final_or_evidence_incomplete")
-    if target_reset is True:
-        baseline_reasons.append("target_reset")
-    if stopped is not True:
-        baseline_reasons.append("stop_not_confirmed")
-    if exit_code not in (0, 3):
-        baseline_reasons.append("execution_failure")
-    if task_counts and any(k != "done" for k in task_counts):
-        baseline_reasons.append("task_not_done")
-    baseline_eligible = score_eligible and not baseline_reasons
+    workflow_conclusion = kwargs.get("workflow_conclusion") if kwargs.get("workflow_conclusion") in WORKFLOW_CONCLUSIONS else None
+    model = kwargs.get("model") if isinstance(kwargs.get("model"), str) and kwargs.get("model") in MODELS else None
+    scoring_version = kwargs.get("scoring_version") if kwargs.get("scoring_version") in SCORING_VERSIONS else None
     summary = {
         "schema_version": SUMMARY_SCHEMA_VERSION,
         "kind": "artex-nightly-public-summary",
@@ -458,11 +497,11 @@ def base_summary(**kwargs: Any) -> dict[str, Any]:
         "report_path": report_path,
         "framework_sha": safe_hash_or_none(kwargs.get("framework_sha"), SAFE_SHA_RE),
         "artex_sha": safe_hash_or_none(kwargs.get("artex_sha"), SAFE_SHA_RE),
-        "target_digest": safe_hash_or_none(kwargs.get("target_digest"), SAFE_TARGET_DIGEST_RE),
-        "model": kwargs.get("model") if isinstance(kwargs.get("model"), str) and SAFE_MODEL_RE.fullmatch(kwargs.get("model")) else None,
+        "target_digest": normalize_target_digest(kwargs.get("target_digest")),
+        "model": model,
         "gateway_policy_hash": safe_hash_or_none(kwargs.get("gateway_policy_hash")),
         "allow_paid": norm_bool(kwargs.get("allow_paid")),
-        "scoring_version": SCORING_VERSION,
+        "scoring_version": scoring_version,
         "case_mode": case_mode if case_mode in {"single", "per_case"} else None,
         "goal_mode": goal_mode if goal_mode in {"golden", "blind"} else None,
         "task_timeout_sec": norm_int(kwargs.get("task_timeout_sec"), 60, 10800),
@@ -500,11 +539,8 @@ def base_summary(**kwargs: Any) -> dict[str, Any]:
         "error_ratio": norm_num(kwargs.get("error_ratio"), 6) if kwargs.get("error_ratio") is not None else None,
         "latency_p95_ms": norm_num(kwargs.get("latency_p95_ms"), 2),
         "traffic_available": bool(kwargs.get("traffic_available")),
-        "score_eligible": bool(score_eligible),
-        "baseline_eligible": bool(baseline_eligible),
-        "baseline_reasons": sorted(set(baseline_reasons)),
         "report_generated": bool(kwargs.get("report_generated")),
-        "failure_reason": kwargs.get("failure_reason") if isinstance(kwargs.get("failure_reason"), str) and SAFE_ENUM_RE.fullmatch(kwargs.get("failure_reason")) else None,
+        "failure_reason": kwargs.get("failure_reason") if kwargs.get("failure_reason") in FAILURE_REASONS else None,
     }
     if summary["error_ratio"] is not None and not (0.0 <= summary["error_ratio"] <= 1.0):
         summary["error_ratio"] = None
@@ -528,11 +564,40 @@ def base_summary(**kwargs: Any) -> dict[str, Any]:
         else None
     )
     summary["actions_url"] = public_actions_url(kwargs.get("repository"), workflow_run_id)
-    if not summary_metadata_complete(summary):
-        summary["baseline_eligible"] = False
-        summary["baseline_reasons"] = sorted(set(summary["baseline_reasons"] + ["metadata_incomplete"]))
+    metadata_complete = summary_metadata_complete(summary)
+    score_eligible = bool(
+        claim_allowed
+        and status == "final"
+        and truth_status == "ok"
+        and stopped is True
+        and selected > 0
+        and bool(task_counts)
+        and target_reset is not True
+        and target_down is not True
+    )
+    baseline_reasons: list[str] = []
+    if event != "schedule":
+        baseline_reasons.append("not_scheduled")
+    if not score_eligible:
+        baseline_reasons.append("score_not_final_or_evidence_incomplete")
+    if target_reset is True:
+        baseline_reasons.append("target_reset")
+    if target_down is True:
+        baseline_reasons.append("target_down")
+    if stopped is not True:
+        baseline_reasons.append("stop_not_confirmed")
+    if exit_code not in (0, 3):
+        baseline_reasons.append("execution_failure")
+    if not task_counts or any(k != "done" for k in task_counts):
+        baseline_reasons.append("task_not_done")
+    if run_attempt != 1:
+        baseline_reasons.append("rerun_attempt")
+    if not metadata_complete:
+        baseline_reasons.append("metadata_incomplete")
+    summary["score_eligible"] = score_eligible
+    summary["baseline_eligible"] = bool(score_eligible and not baseline_reasons)
+    summary["baseline_reasons"] = sorted(set(baseline_reasons))
     return summary
-
 
 def project_summary_from_report(
     report_primary: dict[str, Any],
@@ -571,12 +636,14 @@ def project_summary_from_report(
     task_ledger = [t.get("ledger_status") for t in raw_tasks if isinstance(t, dict) and isinstance(t.get("ledger_status"), str)]
     ledger_status = task_ledger[0] if len(set(task_ledger)) == 1 else ("mixed" if task_ledger else usage.get("ledger_status"))
 
-    evidence_available = bool(score.get("evidence_available"))
-    scoring_status = (score.get("status") if evidence_available else "invalid") or "invalid"
+    evidence_available = bool(score.get("evidence_available")) and bool(score.get("claims_allowed"))
+    scoring_status = (score.get("status") if isinstance(score.get("status"), str) else "invalid")
     if scoring_status not in SCORING_STATUSES:
         scoring_status = "unknown"
-    if scoring_status == "invalid" and not evidence_available:
-        pass
+    if evidence_available and scoring_status not in {"final", "provisional"}:
+        evidence_available = False
+    if not evidence_available and scoring_status in {"final", "provisional"}:
+        scoring_status = "invalid"
     solved_keys = [k for k, v in case_states.items() if v == "solved"] if evidence_available else []
     newly_solved = score.get("newly_solved") if evidence_available else None
     pass_rate = score.get("pass_rate") if evidence_available else None
@@ -653,13 +720,14 @@ def project_summary_from_report(
         target_reset=validity.get("target_reset"),
         not_run_count=not_run,
         exclusion_reasons=sorted(set(exclusion)),
-        selected=norm_int(score.get("selected"), 0, 10000) or len(selected_keys),
+        selected=len(selected_keys),
         available=(norm_int(score.get("available"), 0, 10000) or norm_int(raw_metrics.get("available"), 0, 10000) or 0) if evidence_available else 0,
-        evaluable=norm_int(score.get("evaluable"), 0, 10000) or norm_int(raw_metrics.get("independently_evaluable"), 0, 10000) or 0,
+        evaluable=(norm_int(score.get("evaluable"), 0, 10000) or norm_int(raw_metrics.get("independently_evaluable"), 0, 10000) or 0) if evidence_available else 0,
         newly_solved=newly_solved,
         solved_keys=solved_keys,
         case_states=case_states,
         pass_rate=pass_rate,
+        scoring_version=SCORING_VERSION,
         input_tokens=usage.get("input_tokens"),
         output_tokens=usage.get("output_tokens"),
         cache_read_tokens=usage.get("cache_read_tokens"),
@@ -854,7 +922,7 @@ def project_run_dir(
         if detailed_report is None:
             raise RuntimeError("detailed report module unavailable")
         loaded_report = detailed_report.load_run(run_dir, "primary", expected)
-    except Exception:
+    except (Exception, SystemExit):
         summary = fallback_summary(
             meta={**meta, "selected_keys": (raw_results.get("settings") or {}).get("selected_keys") if isinstance(raw_results.get("settings"), dict) else meta.get("selected_keys")},
             workflow_run_id=workflow_run_id,
@@ -1112,8 +1180,6 @@ def validate_summary(obj: Any) -> dict[str, Any]:
         raise ValueError(f"summary has unexpected keys: {sorted(unknown)[:5]}")
     if obj.get("schema_version") != SUMMARY_SCHEMA_VERSION or obj.get("kind") != "artex-nightly-public-summary":
         raise ValueError("unsupported summary schema")
-    # Validate all field domains strictly; rebuild through base_summary to drop
-    # anything not allowlisted and guarantee types.
     clean = base_summary(
         workflow_run_id=obj.get("workflow_run_id"),
         run_attempt=obj.get("run_attempt"),
@@ -1128,6 +1194,7 @@ def validate_summary(obj: Any) -> dict[str, Any]:
         model=obj.get("model"),
         gateway_policy_hash=obj.get("gateway_policy_hash"),
         allow_paid=obj.get("allow_paid"),
+        scoring_version=obj.get("scoring_version"),
         case_mode=obj.get("case_mode"),
         goal_mode=obj.get("goal_mode"),
         task_timeout_sec=obj.get("task_timeout_sec"),
@@ -1168,21 +1235,13 @@ def validate_summary(obj: Any) -> dict[str, Any]:
         report_generated=obj.get("report_generated"),
         failure_reason=obj.get("failure_reason"),
     )
-    clean["actions_url"] = public_actions_url(
-        (obj.get("actions_url") or "").split("/actions/runs/")[0].replace("https://github.com/", "") if isinstance(obj.get("actions_url"), str) else None,
-        obj.get("workflow_run_id"),
-    )
-    # Recompute derived eligibility using the preserved raw provenance.
-    clean["score_eligible"] = bool(obj.get("score_eligible")) and clean["scoring_status"] == "final" and clean["truth_snapshot_status"] == "ok" and clean["newly_solved"] is not None and clean["pass_rate"] is not None
-    reasons = {r for r in (obj.get("baseline_reasons") or []) if isinstance(r, str) and SAFE_ENUM_RE.fullmatch(r)}
-    if not summary_metadata_complete(clean):
-        reasons.add("metadata_incomplete")
-        clean["baseline_eligible"] = False
-    else:
-        clean["baseline_eligible"] = bool(obj.get("baseline_eligible")) and clean["score_eligible"]
-    clean["baseline_reasons"] = sorted(reasons)
+    repo = None
+    if isinstance(obj.get("actions_url"), str) and obj["actions_url"].startswith("https://github.com/"):
+        candidate = obj["actions_url"].split("/actions/runs/")[0].replace("https://github.com/", "")
+        if SAFE_REPO_RE.fullmatch(candidate):
+            repo = candidate
+    clean["actions_url"] = public_actions_url(repo, clean.get("workflow_run_id"))
     return clean
-
 
 def config_key(summary: dict[str, Any], *, strict: bool = True) -> str:
     if not summary_metadata_complete(summary):
@@ -1216,7 +1275,11 @@ def median_or_none(values: list[float | int | None]) -> float | None:
     vals = [float(v) for v in values if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))]
     if not vals:
         return None
-    return round(statistics.median(vals), 2)
+    return float(statistics.median(vals))
+
+
+def dec(v: Any) -> Decimal:
+    return Decimal(str(v))
 
 
 def same_run(a: dict[str, Any], b: dict[str, Any]) -> bool:
@@ -1235,7 +1298,7 @@ def baseline_for(summary: dict[str, Any], all_runs: list[dict[str, Any]]) -> dic
         return {
             "group": group, "available": False, "samples": 0, "min_samples": 7,
             "window_days": 28, "max_samples": 14, "reason": "metadata_incomplete",
-            "medians": {"pass_rate": None, "total_tokens": None, "turns": None, "error_ratio": None, "requests": None, "http_5xx": None},
+            "medians": {"pass_rate": None, "total_tokens": None, "turns": None, "error_ratio": None, "requests": None, "http_5xx": None, "http_5xx_ratio": None},
             "baseline_run_ids": [],
         }
     if current_time is not None:
@@ -1273,6 +1336,12 @@ def baseline_for(summary: dict[str, Any], all_runs: list[dict[str, Any]]) -> dic
             "error_ratio": median_or_none([r.get("error_ratio") for r in candidates]),
             "requests": median_or_none([r.get("requests") for r in candidates]),
             "http_5xx": median_or_none([r.get("http_5xx") for r in candidates]),
+            "http_5xx_ratio": median_or_none([
+                r.get("http_5xx") / r.get("requests")
+                for r in candidates
+                if isinstance(r.get("requests"), int) and r.get("requests") > 0
+                and isinstance(r.get("http_5xx"), int)
+            ]),
         },
         "baseline_run_ids": [r.get("evaluation_run_id") for r in candidates],
     }
@@ -1287,6 +1356,8 @@ def compute_alerts(summary: dict[str, Any], all_runs: list[dict[str, Any]], base
         add("target_reset", "alert", "Target truth reset detected; score is invalid for baseline.")
     if summary.get("scoring_status") in {"invalid", "not_run", "unknown"}:
         add("invalid_evidence", "alert", "Scoring evidence is not final/valid.")
+    if summary.get("scoring_status") in {"final", "provisional"} and summary.get("stopping_confirmed") is not True:
+        add("stop_not_confirmed", "alert", "Task stop completion was not confirmed.")
     if not summary.get("report_generated"):
         add("report_failure", "alert", f"Report/summary projection failed ({summary.get('failure_reason') or 'unknown'}).")
     if summary.get("failure_reason") == "artifact_missing":
@@ -1295,24 +1366,30 @@ def compute_alerts(summary: dict[str, Any], all_runs: list[dict[str, Any]], base
     if baseline.get("available"):
         med = baseline.get("medians") or {}
         pass_rate = summary.get("pass_rate")
-        if isinstance(pass_rate, (int, float)) and med.get("pass_rate") is not None and (med["pass_rate"] - pass_rate) * 100 >= 10.0:
+        if (
+            summary.get("scoring_status") in {"final", "provisional"}
+            and isinstance(pass_rate, (int, float))
+            and med.get("pass_rate") is not None
+            and (dec(med["pass_rate"]) - dec(pass_rate)) * 100 >= Decimal("10")
+        ):
             add("pass_rate_drop", "alert", "Pass rate is at least 10 percentage points below the same-config baseline median.", {"latest": pass_rate, "baseline_median": med["pass_rate"]})
         tokens = summary.get("total_tokens")
-        if isinstance(tokens, (int, float)) and med.get("total_tokens") not in (None, 0) and tokens >= 1.25 * med["total_tokens"]:
+        if isinstance(tokens, (int, float)) and med.get("total_tokens") not in (None, 0) and dec(tokens) >= Decimal("1.25") * dec(med["total_tokens"]):
             add("tokens_up", "alert", "Token consumption is at least 25% above the same-config baseline median; also check solved count and tokens/solved.", {"latest": tokens, "baseline_median": med["total_tokens"], "tokens_per_solved": summary.get("tokens_per_solved")})
         turns = summary.get("turns")
-        if isinstance(turns, (int, float)) and med.get("turns") not in (None, 0) and turns >= 1.25 * med["turns"]:
+        if isinstance(turns, (int, float)) and med.get("turns") not in (None, 0) and dec(turns) >= Decimal("1.25") * dec(med["turns"]):
             add("turns_up", "alert", "LLM turns are at least 25% above the same-config baseline median; also check solved count and calls/solved.", {"latest": turns, "baseline_median": med["turns"], "calls_per_solved": summary.get("calls_per_solved")})
         noise = summary.get("error_ratio")
         requests = summary.get("requests")
-        if isinstance(noise, (int, float)) and isinstance(requests, int) and requests >= 100 and med.get("error_ratio") is not None and (noise - med["error_ratio"]) * 100 >= 10.0:
+        if isinstance(noise, (int, float)) and isinstance(requests, int) and requests >= 100 and med.get("error_ratio") is not None and (dec(noise) - dec(med["error_ratio"])) * 100 >= Decimal("10"):
             add("noise_up", "alert", "4xx+5xx ratio is at least 10 percentage points above the same-config baseline median with at least 100 requests.", {"latest": noise, "baseline_median": med["error_ratio"], "requests": requests})
-        # 5xx is reported separately from the combined 4xx+5xx ratio.
+        # 5xx is compared as the median of per-run ratios, never median count / median requests.
         five = summary.get("http_5xx")
-        b5 = med.get("http_5xx")
-        b_req = med.get("requests")
-        if isinstance(five, (int, float)) and isinstance(requests, int) and requests >= 100 and isinstance(b5, (int, float)) and isinstance(b_req, (int, float)) and b_req >= 1 and ((five / requests) - (b5 / b_req)) * 100 >= 10.0:
-            add("http_5xx_up", "alert", "5xx ratio is at least 10 percentage points above the same-config baseline median.", {"latest_5xx": five, "requests": requests, "baseline_median_5xx": b5})
+        med5_ratio = med.get("http_5xx_ratio")
+        if isinstance(five, (int, float)) and isinstance(requests, int) and requests >= 100 and med5_ratio is not None:
+            latest5_ratio = dec(five) / dec(requests)
+            if (latest5_ratio - dec(med5_ratio)) * 100 >= Decimal("10"):
+                add("http_5xx_up", "alert", "5xx ratio is at least 10 percentage points above the same-config baseline median.", {"latest_5xx": five, "requests": requests, "latest_5xx_ratio": float(latest5_ratio), "baseline_median_5xx_ratio": med5_ratio})
     # Escalate if the immediately previous same-config eligible scheduled run had the same code.
     for alert in alerts:
         alert["escalated"] = False
@@ -1333,8 +1410,7 @@ def compute_alerts(summary: dict[str, Any], all_runs: list[dict[str, Any]], base
                 continue
             if config_key(other, strict=True) != group:
                 continue
-            if not other.get("baseline_eligible"):
-                continue
+            # Alert continuity includes failed observations; baseline eligibility is separate.
             previous.append(other)
         previous.sort(key=sort_time, reverse=True)
         if previous:
@@ -1392,10 +1468,28 @@ def svg_trend(runs: list[dict[str, Any]], *, days: int, reference: dt.datetime |
     def y(v: float) -> float:
         return pad_t + plot_h * (1.0 - max(0.0, min(1.0, v)))
     valid_points: list[tuple[dt.datetime, float, str]] = []
-    for r, t in window:
+    segments: list[list[tuple[dt.datetime, float, str]]] = []
+    current: list[tuple[dt.datetime, float, str]] = []
+    last_t: dt.datetime | None = None
+    for r, t in sorted(window, key=lambda item: item[1]):
         v = r.get("pass_rate")
-        if isinstance(v, (int, float)) and 0 <= v <= 1:
-            valid_points.append((t, float(v), str(r.get("scoring_status") or "unknown")))
+        status = str(r.get("scoring_status") or "unknown")
+        claim_ok = status in {"final", "provisional"} and isinstance(v, (int, float)) and 0 <= v <= 1
+        if claim_ok:
+            point = (t, float(v), status)
+            if current and last_t is not None and (t - last_t).total_seconds() > 36 * 3600:
+                segments.append(current)
+                current = []
+            current.append(point)
+            valid_points.append(point)
+            last_t = t
+        else:
+            if current:
+                segments.append(current)
+                current = []
+            last_t = None
+    if current:
+        segments.append(current)
     parts = [f'<svg viewBox="0 0 {width} {height}" class="trend" role="img" aria-label="pass rate last {days} days">']
     for frac in (0.0, 0.5, 1.0):
         yy = y(frac)
@@ -1406,9 +1500,10 @@ def svg_trend(runs: list[dict[str, Any]], *, days: int, reference: dt.datetime |
         xx = x(tt)
         parts.append(f'<line x1="{xx:.2f}" y1="{pad_t}" x2="{xx:.2f}" y2="{height-pad_b}" stroke="#f1f5f9" stroke-width="1"/>')
         parts.append(f'<text x="{xx:.2f}" y="{height-6}" text-anchor="middle" class="axis-label">{"-" + str(days_ago) + "d" if days_ago else "now"}</text>')
-    if len(valid_points) >= 2:
-        points = " ".join(f"{x(t):.2f},{y(v):.2f}" for t, v, _ in valid_points)
-        parts.append(f'<polyline points="{points}" fill="none" stroke="#2563eb" stroke-width="2"/>')
+    for segment in segments:
+        if len(segment) >= 2:
+            points = " ".join(f"{x(t):.2f},{y(v):.2f}" for t, v, _ in segment)
+            parts.append(f'<polyline points="{points}" fill="none" stroke="#2563eb" stroke-width="2"/>')
     for t, v, status in valid_points:
         cls = "point provisional" if status == "provisional" else "point"
         parts.append(f'<circle class="{cls}" cx="{x(t):.2f}" cy="{y(v):.2f}" r="3.5"><title>{esc(time_text(t.isoformat().replace("+00:00","Z")))} · {v*100:.1f}% · {esc(status)}</title></circle>')
@@ -1425,13 +1520,19 @@ def window_stats(runs: list[dict[str, Any]], days: int, reference: dt.datetime |
         t = parse_timestamp(r.get("started_at"))
         if t is not None and start <= t <= reference:
             window.append(r)
+    claim_runs = [
+        r for r in window
+        if r.get("scoring_status") in {"final", "provisional"}
+        and isinstance(r.get("pass_rate"), (int, float))
+        and 0 <= r.get("pass_rate") <= 1
+    ]
     return {
         "runs": len(window),
-        "valid_scores": sum(1 for r in window if isinstance(r.get("pass_rate"), (int, float))),
-        "median_pass_rate": median_or_none([r.get("pass_rate") for r in window]),
-        "median_total_tokens": median_or_none([r.get("total_tokens") for r in window]),
-        "median_turns": median_or_none([r.get("turns") for r in window]),
-        "median_error_ratio": median_or_none([r.get("error_ratio") for r in window]),
+        "valid_scores": len(claim_runs),
+        "median_pass_rate": median_or_none([r.get("pass_rate") for r in claim_runs]),
+        "median_total_tokens": median_or_none([r.get("total_tokens") for r in claim_runs]),
+        "median_turns": median_or_none([r.get("turns") for r in claim_runs]),
+        "median_error_ratio": median_or_none([r.get("error_ratio") for r in claim_runs]),
     }
 
 
@@ -1478,10 +1579,7 @@ def latest_comparable(runs: list[dict[str, Any]], focus: dict[str, Any] | None) 
         if parse_timestamp(target.get("started_at")) is not None and sort_time(r) >= sort_time(target):
             continue
         candidates.append(r)
-    if candidates:
-        return candidates[-1]
-    eligible = [r for r in runs if r.get("baseline_eligible")]
-    return eligible[-1] if eligible else None
+    return candidates[-1] if candidates else None
 
 
 def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None = None) -> tuple[str, list[dict[str, Any]]]:
@@ -1542,6 +1640,7 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
         <tr><td>Turns</td><td>{fint(med.get('turns'))}</td><td>{fint(latest.get('turns'))}</td></tr>
         <tr><td>4xx+5xx ratio</td><td>{esc(fpct(med.get('error_ratio')))}</td><td>{esc(fpct(latest.get('error_ratio')))}</td></tr>
         <tr><td>5xx requests</td><td>{fint(med.get('http_5xx'))}</td><td>{fint(latest.get('http_5xx'))}</td></tr>
+        <tr><td>5xx ratio (median of per-run ratios)</td><td>{esc(fpct(med.get('http_5xx_ratio')))}</td><td>{esc(fpct((latest.get('http_5xx') / latest.get('requests')) if isinstance(latest.get('requests'), int) and latest.get('requests') > 0 and isinstance(latest.get('http_5xx'), int) else None))}</td></tr>
       </tbody></table>
       {render_alert_list(alerts)}
     </section>"""
@@ -1710,12 +1809,18 @@ def build_site(reports_dir: pathlib.Path, out_site: pathlib.Path, summary_md: pa
     runs = load_history(reports_dir)
     focus = None
     if focus_path is not None:
+        rel_focus = focus_path.as_posix()
+        if focus_path.is_absolute():
+            try:
+                rel_focus = focus_path.resolve().relative_to(reports_dir.resolve()).as_posix()
+            except ValueError:
+                rel_focus = focus_path.as_posix()
         for r in runs:
-            if r.get("_history_path") == str(focus_path):
+            if r.get("_history_path") == rel_focus:
                 focus = r
                 break
         if focus is None:
-            focus = max(runs, key=lambda r: (sort_time(r), r.get("_history_path", ""))) if runs else None
+            raise ValueError("focus history path not found in reports history")
     latest = focus or (max(runs, key=lambda r: (sort_time(r), r.get("_history_path", ""))) if runs else None)
     out_site.mkdir(parents=True, exist_ok=True)
     # Write aggregates (public summaries only; internal _history_path stripped).
@@ -1763,40 +1868,38 @@ def build_site(reports_dir: pathlib.Path, out_site: pathlib.Path, summary_md: pa
 # Artifact validation and archiving
 # ---------------------------------------------------------------------------
 
-ALLOWED_FILE_PATTERNS = [
-    re.compile(r"^workflow-meta\.json$"),
-    re.compile(r"^detailed-report\.(?:json|html)$"),
-    re.compile(r"^latest-(?:results\.json|report\.md|trace\.jsonl)$"),
-    re.compile(r"^run-\d+\.log$"),
-    re.compile(r"^[A-Za-z0-9._-]+-(?:results\.json|trace\.jsonl|sut-access\.jsonl|truth-(?:before|progress|after)\.json|partial\.json|report\.md)$"),
-]
-MAX_FILE_BYTES = {
-    ".log": 8_000_000,
-    ".jsonl": 32_000_000,
-    "json": 16_000_000,
-    "html": 4_000_000,
-    "md": 2_000_000,
+PUBLIC_ARTIFACT_FILES = {
+    "summary.json": 512_000,
+    "detailed-report.json": 2_000_000,
+    "index.html": 4_000_000,
 }
-MAX_TOTAL_BYTES = 64_000_000
-MAX_FILES = 80
+MAX_ARTIFACT_TOTAL_BYTES = 6_500_000
+EVIDENCE_KINDS = {"results", "trace", "sut_access", "truth_snapshot", "workflow_log", "workflow_meta", "other"}
+DETAIL_KEYS = {"schema_version", "kind", "generated_at", "summary", "cases", "timeline", "evidence", "limitations"}
 
 
 def resolve_artifact_root(artifact_dir: pathlib.Path) -> pathlib.Path:
     if not artifact_dir.exists() or artifact_dir.is_symlink() or not artifact_dir.is_dir():
         raise FileNotFoundError("artifact directory missing")
     entries = list(artifact_dir.iterdir())
-    if len(entries) == 1 and entries[0].is_dir() and not entries[0].is_symlink() and entries[0].name == "nightly-reports":
+    if len(entries) == 1 and entries[0].is_dir() and not entries[0].is_symlink() and entries[0].name in {"nightly-public", "nightly-reports"}:
         return entries[0]
     return artifact_dir
 
 
 def validate_artifact(artifact_dir: pathlib.Path) -> tuple[bool, pathlib.Path | None, str]:
+    """Validate the public-safe intermediate bundle.
+
+    File-system violations (symlinks, extra files, oversize) raise so the
+    archive job fails loudly. Missing/incomplete bundles return ok=False so a
+    sanitized placeholder record can be archived.
+    """
     try:
         root = resolve_artifact_root(artifact_dir)
     except FileNotFoundError:
         return False, None, "artifact_missing"
     total = 0
-    count = 0
+    names: set[str] = set()
     for p in sorted(root.rglob("*")):
         if p.is_symlink():
             raise ValueError(f"artifact contains symlink: {p.name}")
@@ -1804,18 +1907,150 @@ def validate_artifact(artifact_dir: pathlib.Path) -> tuple[bool, pathlib.Path | 
             raise ValueError(f"artifact contains unexpected directory: {p.name}")
         if not p.is_file():
             raise ValueError("artifact contains non-regular file")
-        if not any(pat.fullmatch(p.name) for pat in ALLOWED_FILE_PATTERNS):
+        if p.name not in PUBLIC_ARTIFACT_FILES:
             raise ValueError(f"artifact contains unexpected file: {p.name}")
         size = p.stat().st_size
-        suffix = ".jsonl" if p.name.endswith(".jsonl") else p.suffix.lstrip(".")
-        limit = MAX_FILE_BYTES.get(suffix, 16_000_000)
-        if size > limit:
+        if size > PUBLIC_ARTIFACT_FILES[p.name]:
             raise ValueError(f"artifact file too large: {p.name}")
         total += size
-        count += 1
-        if total > MAX_TOTAL_BYTES or count > MAX_FILES:
-            raise ValueError("artifact exceeds size/file limits")
+        if total > MAX_ARTIFACT_TOTAL_BYTES:
+            raise ValueError("artifact exceeds size limit")
+        names.add(p.name)
+    if not {"summary.json", "detailed-report.json"}.issubset(names):
+        return False, root, "artifact_incomplete"
     return True, root, "ok"
+
+
+def validate_public_detail(obj: Any, summary: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(obj, dict):
+        raise ValueError("detail is not an object")
+    if set(obj) != DETAIL_KEYS:
+        raise ValueError("detail has unexpected keys")
+    if obj.get("schema_version") != PUBLIC_DETAIL_SCHEMA_VERSION or obj.get("kind") != "artex-nightly-public-detailed":
+        raise ValueError("unsupported detail schema")
+    generated_at = obj.get("generated_at")
+    if generated_at is not None:
+        generated_at = norm_timestamp(generated_at)
+        if generated_at is None:
+            raise ValueError("invalid detail timestamp")
+    detail_summary = validate_summary(obj.get("summary"))
+    if detail_summary != summary:
+        raise ValueError("detail summary does not match summary.json")
+    raw_cases = obj.get("cases")
+    if not isinstance(raw_cases, list) or len(raw_cases) > 200:
+        raise ValueError("invalid cases")
+    expected_selected = summary.get("selected_keys") or []
+    expected_states = summary.get("case_states") or {}
+    cases: list[dict[str, Any]] = []
+    seen_cases: set[str] = set()
+    for c in raw_cases:
+        if not isinstance(c, dict) or set(c) != {"key", "name", "category", "state"}:
+            raise ValueError("invalid case entry")
+        key = c.get("key")
+        if not isinstance(key, str) or key not in CHALLENGES or key in seen_cases:
+            raise ValueError("invalid case key")
+        name, category = CHALLENGES[key]
+        if c.get("name") != name or c.get("category") != category:
+            raise ValueError("case catalog mismatch")
+        state = c.get("state")
+        if state not in {"solved", "unsolved", "unknown", "not_run"}:
+            raise ValueError("invalid case state")
+        if state != expected_states.get(key, "unknown"):
+            raise ValueError("case state mismatch")
+        seen_cases.add(key)
+        cases.append({"key": key, "name": name, "category": category, "state": state})
+    if sorted(seen_cases) != sorted(expected_selected):
+        # cases may be empty for summaries without selected keys; otherwise exact match
+        if expected_selected or cases:
+            raise ValueError("case coverage mismatch")
+    raw_timeline = obj.get("timeline")
+    if not isinstance(raw_timeline, list) or len(raw_timeline) > 300:
+        raise ValueError("invalid timeline")
+    timeline: list[dict[str, Any]] = []
+    for n in raw_timeline:
+        if not isinstance(n, dict) or set(n) != {"timestamp", "kind", "label", "actor", "timestamp_source", "confidence"}:
+            raise ValueError("invalid timeline entry")
+        ts = norm_timestamp(n.get("timestamp"))
+        kind = n.get("kind")
+        actor = n.get("actor")
+        source = n.get("timestamp_source")
+        confidence = n.get("confidence")
+        if ts is None or kind not in EVENT_LABELS or n.get("label") != EVENT_LABELS[kind]:
+            raise ValueError("invalid timeline event")
+        if actor not in ACTORS or source not in TIMESTAMP_SOURCES or confidence not in CONFIDENCES:
+            raise ValueError("invalid timeline enum")
+        timeline.append({"timestamp": ts, "kind": kind, "label": EVENT_LABELS[kind], "actor": actor, "timestamp_source": source, "confidence": confidence})
+    raw_evidence = obj.get("evidence")
+    if not isinstance(raw_evidence, list) or len(raw_evidence) > 200:
+        raise ValueError("invalid evidence")
+    evidence: list[dict[str, Any]] = []
+    for e in raw_evidence:
+        if not isinstance(e, dict) or not set(e) <= {"kind", "sha256", "bytes"}:
+            raise ValueError("invalid evidence entry")
+        kind = e.get("kind")
+        if kind not in EVIDENCE_KINDS:
+            raise ValueError("invalid evidence kind")
+        entry: dict[str, Any] = {"kind": kind}
+        if "sha256" in e:
+            sha = safe_hash_or_none(e.get("sha256"))
+            if sha is None:
+                raise ValueError("invalid evidence sha")
+            entry["sha256"] = sha
+        if "bytes" in e:
+            size = norm_int(e.get("bytes"), 0, 2_000_000_000)
+            if size is None:
+                raise ValueError("invalid evidence bytes")
+            entry["bytes"] = size
+        evidence.append(entry)
+    if obj.get("limitations") != PUBLIC_LIMITATIONS:
+        raise ValueError("limitations mismatch")
+    return {
+        "schema_version": PUBLIC_DETAIL_SCHEMA_VERSION,
+        "kind": "artex-nightly-public-detailed",
+        "generated_at": generated_at,
+        "summary": summary,
+        "cases": cases,
+        "timeline": timeline,
+        "evidence": evidence,
+        "limitations": PUBLIC_LIMITATIONS,
+    }
+
+
+def placeholder_bundle(
+    out_dir: pathlib.Path,
+    *,
+    meta: dict[str, Any] | None = None,
+    workflow_run_id: str | None,
+    run_attempt: int,
+    event: str | None,
+    framework_sha: str | None,
+    repository: str | None,
+    exit_code: int | None,
+    workflow_conclusion: str | None,
+    started_at: str | None,
+    failure_reason: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    meta = dict(meta or {})
+    if started_at and norm_timestamp(started_at):
+        meta["started_at"] = norm_timestamp(started_at)
+    summary = fallback_summary(
+        meta=meta,
+        workflow_run_id=workflow_run_id,
+        run_attempt=run_attempt,
+        event=event or meta.get("event"),
+        framework_sha=framework_sha or meta.get("framework_sha"),
+        exit_code=exit_code,
+        workflow_conclusion=workflow_conclusion,
+        evaluation_run_id=None,
+        failure_reason=failure_reason,
+        report_generated=False,
+    )
+    summary = validate_summary(summary)
+    detail = build_public_detail(summary, None)
+    write_json(out_dir / "summary.json", summary)
+    write_json(out_dir / "detailed-report.json", detail)
+    write_text(out_dir / "index.html", render_public_detail_html(detail))
+    return summary, detail
 
 
 def archive_run(
@@ -1830,43 +2065,69 @@ def archive_run(
     workflow_conclusion: str | None,
     expected_run_id: str | None,
     repository: str | None,
+    started_at: str | None = None,
 ) -> tuple[pathlib.Path, dict[str, Any]]:
     reports_dir.mkdir(parents=True, exist_ok=True)
+    trusted_started = norm_timestamp(started_at)
     artifact_ok, root, reason = validate_artifact(artifact_dir)
-    meta = meta_safe(root / "workflow-meta.json") if artifact_ok and root is not None and (root / "workflow-meta.json").exists() else {}
-    if not artifact_ok:
-        summary, detail = project_run_dir(
-            artifact_dir,
-            meta={},
-            workflow_run_id=workflow_run_id,
-            run_attempt=run_attempt,
-            event=event,
-            framework_sha=framework_sha,
-            repository=repository,
-            exit_code=exit_code,
-            workflow_conclusion=workflow_conclusion,
-            evaluation_run_id=expected_run_id,
-            expected_run_id=expected_run_id,
-            failure_reason=reason,
-        )
-    else:
-        assert root is not None
-        summary, detail = project_run_dir(
-            root,
+    summary: dict[str, Any] | None = None
+    detail: dict[str, Any] | None = None
+    failure_reason: str | None = None
+    if artifact_ok and root is not None:
+        try:
+            raw_summary = safe_json_load(root / "summary.json", max_bytes=512_000)
+            raw_detail = safe_json_load(root / "detailed-report.json", max_bytes=2_000_000)
+            if not isinstance(raw_summary, dict) or not isinstance(raw_detail, dict):
+                raise ValueError("summary/detail not object")
+            detail_summary_raw = raw_detail.get("summary")
+            raw_exit = norm_int(raw_summary.get("exit_code"), 0, 255)
+            conclusion_override = None
+            if raw_exit is not None:
+                conclusion_override = "success" if raw_exit == 0 else "failure"
+            elif isinstance(workflow_conclusion, str) and SAFE_ENUM_RE.fullmatch(workflow_conclusion):
+                conclusion_override = workflow_conclusion
+            for target in (raw_summary, detail_summary_raw):
+                if not isinstance(target, dict):
+                    continue
+                if target.get("started_at") is None and trusted_started:
+                    target["started_at"] = trusted_started
+                if conclusion_override is not None:
+                    target["workflow_conclusion"] = conclusion_override
+            candidate_summary = validate_summary(raw_summary)
+            wf_id = str(workflow_run_id) if workflow_run_id and str(workflow_run_id).isdigit() else None
+            expected_eval_id = f"gh-{wf_id}-{run_attempt}" if wf_id else None
+            if wf_id is None or candidate_summary.get("workflow_run_id") != wf_id or candidate_summary.get("run_attempt") != run_attempt:
+                raise ValueError("summary identity mismatch")
+            if expected_eval_id is not None and candidate_summary.get("evaluation_run_id") != expected_eval_id:
+                raise ValueError("summary evaluation identity mismatch")
+            if expected_run_id and expected_run_id != candidate_summary.get("evaluation_run_id"):
+                raise ValueError("expected run id mismatch")
+            candidate_detail = validate_public_detail(raw_detail, candidate_summary)
+            summary, detail = candidate_summary, candidate_detail
+        except (ValueError, TypeError, KeyError, OSError, json.JSONDecodeError):
+            failure_reason = "artifact_validation_error"
+    elif not artifact_ok:
+        failure_reason = reason or "artifact_missing"
+    if summary is None or detail is None:
+        failure_reason = failure_reason or "artifact_invalid"
+        meta: dict[str, Any] = {}
+        if trusted_started:
+            meta["started_at"] = trusted_started
+        summary = fallback_summary(
             meta=meta,
             workflow_run_id=workflow_run_id,
             run_attempt=run_attempt,
             event=event,
             framework_sha=framework_sha,
-            repository=repository,
             exit_code=exit_code,
             workflow_conclusion=workflow_conclusion,
-            evaluation_run_id=expected_run_id or meta.get("evaluation_run_id"),
-            expected_run_id=expected_run_id,
-            failure_reason=reason if reason != "ok" else None,
+            evaluation_run_id=None,
+            failure_reason=failure_reason,
+            report_generated=False,
         )
-    # Rebuild through base_summary to guarantee exact allowlist and recompute eligibility.
-    summary = validate_summary(summary)
+        summary = validate_summary(summary)
+        detail = build_public_detail(summary, None)
+    # summary/detail are fully validated and projected through the allowlist.
     started = parse_timestamp(summary.get("started_at"))
     year = f"{started.year:04d}" if started else "0000"
     month = f"{started.month:02d}" if started else "00"
@@ -1885,12 +2146,10 @@ def archive_run(
     run_dir = reports_dir / summary["report_path"]
     if history_path.exists():
         existing = validate_summary(json.loads(history_path.read_text(encoding="utf-8")))
-        # report_path may have been normalized when first written
         existing.pop("report_path", None)
         comparable = {k: v for k, v in summary.items() if k != "report_path"}
         if existing != comparable:
             raise ValueError("conflicting summary already exists for this run/attempt")
-        # Ensure public assets exist; do not rewrite summary.
         if not (run_dir / "index.html").exists() or not (run_dir / "detailed-report.json").exists():
             write_json(run_dir / "detailed-report.json", detail)
             write_text(run_dir / "index.html", render_public_detail_html(detail))
@@ -1899,11 +2158,6 @@ def archive_run(
     write_json(run_dir / "detailed-report.json", detail)
     write_text(run_dir / "index.html", render_public_detail_html(detail))
     return history_path, summary
-
-
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
@@ -1921,6 +2175,20 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--workflow-conclusion")
     p.add_argument("--evaluation-run-id")
     p.add_argument("--expected-run-id")
+    p.add_argument("--failure-reason")
+
+    ph = sub.add_parser("placeholder")
+    ph.add_argument("--out-dir", required=True, type=pathlib.Path)
+    ph.add_argument("--workflow-run-id")
+    ph.add_argument("--run-attempt", type=int, default=1)
+    ph.add_argument("--event")
+    ph.add_argument("--framework-sha")
+    ph.add_argument("--repository")
+    ph.add_argument("--exit-code", type=int)
+    ph.add_argument("--workflow-conclusion")
+    ph.add_argument("--started-at")
+    ph.add_argument("--failure-reason", default="artifact_missing")
+    ph.add_argument("--meta-path", type=pathlib.Path)
 
     a = sub.add_parser("archive")
     a.add_argument("--artifact-dir", required=True, type=pathlib.Path)
@@ -1932,6 +2200,7 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--repository")
     a.add_argument("--exit-code", type=int)
     a.add_argument("--workflow-conclusion")
+    a.add_argument("--started-at")
     a.add_argument("--run-id")
 
     b = sub.add_parser("build-site")
@@ -1949,11 +2218,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"ok": ok, "reason": reason}))
         return 0 if ok else 1
     if args.cmd == "project":
-        artifact_ok, root, reason = validate_artifact(args.run_dir)
-        if not artifact_ok:
-            meta = {}
-            if args.run_dir.exists():
-                meta = meta_safe(args.run_dir / "workflow-meta.json")
+        meta = {}
+        if args.run_dir.is_dir() and not args.run_dir.is_symlink() and (args.run_dir / "workflow-meta.json").exists():
+            meta = meta_safe(args.run_dir / "workflow-meta.json")
+        try:
             summary, detail = project_run_dir(
                 args.run_dir,
                 meta=meta,
@@ -1966,31 +2234,59 @@ def main(argv: list[str] | None = None) -> int:
                 workflow_conclusion=args.workflow_conclusion,
                 evaluation_run_id=args.evaluation_run_id,
                 expected_run_id=args.expected_run_id,
-                failure_reason=reason,
+                failure_reason=args.failure_reason,
             )
-        else:
-            assert root is not None
-            meta = meta_safe(root / "workflow-meta.json") if (root / "workflow-meta.json").exists() else {}
-            summary, detail = project_run_dir(
-                root,
+        except (Exception, SystemExit):
+            meta = dict(meta)
+            if args.failure_reason:
+                meta["started_at"] = meta.get("started_at")
+            summary, detail = fallback_summary(
                 meta=meta,
                 workflow_run_id=args.workflow_run_id,
                 run_attempt=args.run_attempt,
                 event=args.event,
                 framework_sha=args.framework_sha,
-                repository=args.repository,
                 exit_code=args.exit_code,
                 workflow_conclusion=args.workflow_conclusion,
-                evaluation_run_id=args.evaluation_run_id or meta.get("evaluation_run_id"),
-                expected_run_id=args.expected_run_id,
-                failure_reason=reason if reason != "ok" else None,
-            )
+                evaluation_run_id=args.evaluation_run_id,
+                failure_reason=args.failure_reason or "report_projection_failed",
+                report_generated=False,
+            ), None
         summary = validate_summary(summary)
-        detail = {**detail, "summary": summary}
+        if detail is None:
+            detail = build_public_detail(summary, None)
+        detail = {
+            **detail,
+            "generated_at": summary.get("finished_at") or summary.get("started_at"),
+            "summary": summary,
+            "cases": public_cases(summary.get("case_states") or {}, summary.get("selected_keys") or []),
+        }
+        validate_public_detail(detail, summary)
         write_json(args.out_dir / "summary.json", summary)
         write_json(args.out_dir / "detailed-report.json", detail)
         write_text(args.out_dir / "index.html", render_public_detail_html(detail))
         print(f"wrote {args.out_dir} (scoring={summary['scoring_status']}, baseline_eligible={summary['baseline_eligible']})")
+        return 0
+    if args.cmd == "placeholder":
+        meta = {}
+        if args.meta_path is not None and args.meta_path.exists() and not args.meta_path.is_symlink():
+            meta = meta_safe(args.meta_path)
+        if args.started_at:
+            meta["started_at"] = meta.get("started_at") or norm_timestamp(args.started_at)
+        summary, _detail = placeholder_bundle(
+            args.out_dir,
+            meta=meta,
+            workflow_run_id=args.workflow_run_id,
+            run_attempt=args.run_attempt,
+            event=args.event,
+            framework_sha=args.framework_sha,
+            repository=args.repository,
+            exit_code=args.exit_code,
+            workflow_conclusion=args.workflow_conclusion,
+            started_at=args.started_at,
+            failure_reason=args.failure_reason,
+        )
+        print(f"wrote placeholder {args.out_dir} ({summary.get('failure_reason')})")
         return 0
     if args.cmd == "archive":
         try:
@@ -2005,6 +2301,7 @@ def main(argv: list[str] | None = None) -> int:
                 workflow_conclusion=args.workflow_conclusion,
                 expected_run_id=args.run_id,
                 repository=args.repository,
+                started_at=args.started_at,
             )
         except Exception as exc:
             print(f"archive failed: {exc}", file=sys.stderr)
@@ -2014,11 +2311,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"HISTORY_PATH={rel}")
         return 0
     if args.cmd == "build-site":
-        alerts = build_site(args.reports_dir, args.out_site, args.summary_md, args.focus_history_path)
+        try:
+            alerts = build_site(args.reports_dir, args.out_site, args.summary_md, args.focus_history_path)
+        except Exception as exc:
+            print(f"build-site failed: {exc}", file=sys.stderr)
+            return 1
         print(f"built {args.out_site} (alerts={','.join(a.get('code','') for a in alerts) or 'none'})")
         return 0
     return 2
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
