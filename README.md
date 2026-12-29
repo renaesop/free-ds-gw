@@ -84,6 +84,19 @@ The GitHub Actions workflow `.github/workflows/artex-nightly.yml` runs daily at 
 
 Actions retains evaluation artifacts for 30 days, including JSON and Markdown reports, JSONL traces, and SUT logs.
 
+### Evaluation results
+
+[Live public report dashboard](https://renaesop.github.io/free-ds-gw/) · [Public-safe run history](https://github.com/renaesop/free-ds-gw/tree/reports) · [Report methodology](nightly/README.md)
+
+Latest full 19-challenge Juice Shop runs (truth-delta scoring from `/api/Challenges`, task goals and findings reported separately; single samples with different budgets and evaluator commits, so comparisons are descriptive only):
+
+| Run | Trigger / budget | Solved | Pass rate | LLM turns | Input / output / cache tokens | Wall time | Outcome |
+| --- | --- | ---: | ---: | ---: | --- | ---: | --- |
+| [Actions #52445481894](https://github.com/renaesop/free-ds-gw/actions/runs/52445481894) | manual / 2h | 17 / 19 | 89.47% | 1,258 | 78,399,696 / 473,076 / 72,008,768 | 7,231.26 s | timeout (exit 4), scoring `final`, stop confirmed; unresolved `noSqlCommandChallenge`, `ssrfChallenge`; SUT 1,110 requests, 40.99% 4xx+5xx |
+| [Actions #52424870507](https://github.com/renaesop/free-ds-gw/actions/runs/52424870507) | schedule / 1h | 11 / 19 | 57.89% | 456 | 25,957,844 / 181,326 / 23,774,400 | 3,327.87 s | done, scoring `final`, task goals 1/1; SUT 468 requests, 33.12% 4xx+5xx |
+
+The current strict public history contains only pipeline validation/smoke runs so far: six manual 1-challenge, 60-second-timeout runs each scored `1/1` (`final`, exit 4, `baseline_eligible=false`) while verifying the evaluator, evidence snapshots, archiving, and Pages publication chain. The full-suite rows above predate the current per-case snapshot schema and are not included in the baseline-eligible history. New scheduled nightly runs will append strict, comparable observations to the dashboard.
+
 ## Build from source or load an offline image
 
 Use Docker Compose v2 in the project directory. The following commands generate a local token from the template on first use and preserve any existing `.env` file.

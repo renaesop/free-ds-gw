@@ -75,6 +75,19 @@ services:
 
 GitHub Actions 工作流 `.github/workflows/artex-nightly.yml` 每日北京时间 02:00 自动执行，也可手动触发。需要先在仓库 Actions secrets 配置至少一个上游密钥（如 `AMD_API_KEY`、`VULTR_API_KEY`、`SANDBASE_API_KEY`、`ORCA_API_KEY` 或 `OPENFERENCE_API_KEY`），或同时配置 `DEEPSEEK_API_KEY` / `OPENROUTER_API_KEY` 并启用付费兜底（手动触发勾选 `allow_paid`，定时任务设置仓库变量 `ARTEX_NIGHTLY_ALLOW_PAID=true`）。评测结果（JSON、Markdown、JSONL trace 与 SUT 日志）作为 Actions artifact 保留 30 天。
 
+### 评测结果
+
+[公开报告与历史仪表盘](https://renaesop.github.io/free-ds-gw/) · [公开安全运行历史](https://github.com/renaesop/free-ds-gw/tree/reports) · [报告指标与方法说明](nightly/README.md)
+
+最近两轮完整 19 题 Juice Shop 评测（以 Juice Shop `/api/Challenges` truth delta 计分；ARTEX task goal 与 findings 单独统计。两次均为单样本，预算和 evaluator 提交不同，差异仅作描述性对比）：
+
+| 运行 | 触发方式 / 预算 | 解题数 | 通过率 | LLM 轮次 | 输入 / 输出 / 缓存 token | 墙钟耗时 | 结果 |
+| --- | --- | ---: | ---: | ---: | --- | ---: | --- |
+| [Actions #52445481894](https://github.com/renaesop/free-ds-gw/actions/runs/52445481894) | 手动 / 2 小时 | 17 / 19 | 89.47% | 1,258 | 78,399,696 / 473,076 / 72,008,768 | 7,231.26 秒 | 超时退出（exit 4），评分 `final`，停止已确认；未通过 `noSqlCommandChallenge`、`ssrfChallenge`；SUT 1,110 次请求，4xx+5xx 40.99% |
+| [Actions #52424870507](https://github.com/renaesop/free-ds-gw/actions/runs/52424870507) | 定时 / 1 小时 | 11 / 19 | 57.89% | 456 | 25,957,844 / 181,326 / 23,774,400 | 3,327.87 秒 | 正常完成，评分 `final`，任务目标 1/1；SUT 468 次请求，4xx+5xx 33.12% |
+
+当前严格的公开历史中暂时只有流水线验证/烟雾运行：6 次手动、单题、60 秒超时的运行均记录为 `1/1`（`final`、exit 4、`baseline_eligible=false`），用于验证 evaluator、不可变证据快照、归档与 Pages 发布链路。上表完整题集结果早于当前 per-case 快照协议，未纳入默认可比基线；后续新的定时夜间评测会持续把严格可比的观测追加到仪表盘。
+
 ## 源码与离线部署
 
 在项目目录中使用 Docker Compose v2。首次执行下面的命令会从模板生成本地令牌，已有的 `.env` 会保留。
