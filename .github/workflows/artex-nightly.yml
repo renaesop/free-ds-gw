@@ -27,9 +27,13 @@ on:
         options: [golden, blind]
         default: golden
       task_timeout_sec:
-        description: 'Overall/single-task timeout in seconds (60-9000)'
+        description: 'Single-task timeout in seconds (60-18000)'
         required: false
-        default: '3600'
+        default: '18000'
+      force_settle_sec:
+        description: 'Settle active tasks after this many seconds (60-18000, at most task_timeout_sec)'
+        required: false
+        default: '16200'
       case_timeout_sec:
         description: 'Per-challenge timeout in seconds (60-3600)'
         required: false
@@ -66,7 +70,7 @@ jobs:
     # GitHub Actions environment's secrets.
     environment: nightly-build
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 360
     outputs:
       evaluation_run_id: ${{ steps.prepare.outputs.evaluation_run_id }}
       evaluation_exit_code: ${{ steps.evaluate.outputs.exit_code }}
@@ -86,6 +90,7 @@ jobs:
           INPUT_CASE_MODE: ${{ inputs.case_mode }}
           INPUT_GOAL_MODE: ${{ inputs.goal_mode }}
           INPUT_TASK_TIMEOUT: ${{ inputs.task_timeout_sec }}
+          INPUT_FORCE_SETTLE: ${{ inputs.force_settle_sec }}
           INPUT_CASE_TIMEOUT: ${{ inputs.case_timeout_sec }}
           INPUT_PAID_DAILY_REQUESTS: ${{ inputs.paid_daily_requests }}
           INPUT_PAID_RPM: ${{ inputs.paid_rpm }}
@@ -190,9 +195,12 @@ jobs:
               raise SystemExit("goal_mode must be golden or blind")
           if goal_mode == "blind" and case_mode == "per_case":
               raise SystemExit("goal_mode=blind is only supported with case_mode=single")
-          task_timeout = parse_int("task_timeout_sec", env.get("INPUT_TASK_TIMEOUT"), 3600, 60, 10800)
+          task_timeout = parse_int("task_timeout_sec", env.get("INPUT_TASK_TIMEOUT"), 18000, 60, 18000)
+          force_settle = parse_int("force_settle_sec", env.get("INPUT_FORCE_SETTLE"), 16200, 60, 18000)
+          if force_settle > task_timeout:
+              raise SystemExit("force_settle_sec must not exceed task_timeout_sec")
           case_timeout = parse_int("case_timeout_sec", env.get("INPUT_CASE_TIMEOUT"), 300, 60, 3600)
-          total_budget = 9000
+          total_budget = 18000
           if case_mode == "single" and task_timeout > total_budget:
               raise SystemExit(f"single-task timeout {task_timeout}s exceeds the {total_budget}s evaluation budget")
           if case_mode == "per_case":
@@ -295,6 +303,7 @@ jobs:
               "EVAL_GOAL_MODE": goal_mode,
               "EVAL_CHALLENGE_KEYS": ",".join(keys),
               "EVAL_TASK_TIMEOUT_SEC": str(task_timeout),
+              "EVAL_FORCE_SETTLE_SEC": str(force_settle),
               "EVAL_CASE_TIMEOUT_SEC": str(case_timeout),
               "EVAL_TOTAL_BUDGET_SEC": str(total_budget),
               "EVAL_FAIL_ON_UNSOLVED": "true" if fail_on_unsolved else "false",
@@ -331,6 +340,7 @@ jobs:
               "goal_mode": goal_mode,
               "selected_keys": selected_keys,
               "task_timeout_sec": task_timeout,
+              "force_settle_sec": force_settle,
               "case_timeout_sec": case_timeout,
               "total_budget_sec": total_budget,
               "allow_paid": allow_paid,

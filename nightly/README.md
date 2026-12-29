@@ -88,7 +88,7 @@ silently skipping them.
 - `EVAL_CASE_MODE=per_case`: one task per selected key with `EVAL_CASE_TIMEOUT_SEC`;
   each case is scored from the truth delta before/after that case and marked
   `independently_evaluable=false` if it was already solved earlier. Before starting
-  the next case, the previous timed-out task must have a confirmed pause/terminal
+  the next case, the previous task must have a confirmed pause/terminal
   state; ARTEX HTTP 409 cleanup responses are retried within a bounded deadline
   (`paused=true` alone is not enough), and if cleanup remains unconfirmed the loop
   stops, remaining cases are marked `not_run` with the actual reason, and partial
@@ -109,9 +109,24 @@ silently skipping them.
   contract, not a guarantee of a genuinely held-out benchmark.
 - `EVAL_CHALLENGE_KEYS`: comma-separated subset of keys (empty = all 19). Empty
   selections, duplicates and keys missing from `/api/Challenges` are rejected.
-- `EVAL_TOTAL_BUDGET_SEC` (default 9000s) bounds the whole run from process start;
-  preparation and each task/polling phase share the same absolute deadline, and
-  partial results are saved atomically after every task and on fatal errors.
+- The single-task timeout defaults to **5 hours** (`EVAL_TASK_TIMEOUT_SEC=18000`).
+  The evaluator gives ARTEX the task timeout capped by the remaining run budget.
+  It stops polling at **4.5 hours** (`EVAL_FORCE_SETTLE_SEC=16200`) or sooner if
+  the task timeout or remaining budget is shorter. In per-case mode this limit
+  applies separately to each task, capped by `EVAL_CASE_TIMEOUT_SEC` (default 300).
+- A task that finishes naturally is `done`. For an active task at the limit, the
+  evaluator captures authoritative truth **before** requesting a pause. With a
+  valid boundary and confirmed stop, the task is `settled`. The score uses that
+  sample even if more challenges change during cleanup. Results include each
+  task's `active_budget_sec` and record `settlement_reason=evaluation_budget` for
+  settled tasks. Complete, valid evidence gives a final score. Both completed
+  outcomes normally exit 0, or 3 if `fail_on_unsolved` is enabled and any
+  selected challenge remains unsolved. Missing boundary truth or an unconfirmed
+  stop gives `timeout`, exit 4 and provisional or invalid evidence.
+- `EVAL_TOTAL_BUDGET_SEC` (default 18000s) bounds active work from process start.
+  Preparation and polling share that budget. Cleanup and reporting can extend
+  past the active deadline. The evaluator saves partial results atomically after
+  each task and on fatal errors.
 - Tasks are created with `task_mode=ctf`, `turbo=true`, `target_gate=false`, and an
   operator scope row for `vuln.eval.local` is added. ARTEX sandboxing is off in this
   dev nightly stack, so agent Bash/Python runs in the ARTEX container.
@@ -131,7 +146,7 @@ The report includes:
 - Each run writes `*-truth-before.json` and `*-truth-after.json` snapshots (selected
   keys + sample timestamp) and records `truth_snapshots` in results. Both modes use
   the shared target monitor, which writes `*-truth-progress.json` and keeps the
-  last validated in-task snapshot: if the final truth lookup fails, scoring uses
+  last validated in-task snapshot. If the ordinary post-task lookup fails, scoring uses
   that snapshot with `truth_snapshot_status=stale_fallback` and
   `scoring_status=provisional`; a baseline-only sample is not accepted as post-task
   evidence and yields `unavailable`/`invalid`. Any previously solved key reverting
@@ -224,10 +239,11 @@ orphan `reports` branch with GitHub Pages (Actions deployment mode):
 
 **Truth-delta score and execution status are independent.** The score counts
 newly solved challenges among the selected keys. Manual validation runs may
-cover only part of the suite. Each current public smoke test selected one
-challenge and scored `1/1` (100%, `final`), yet the task timed out at 60
-seconds (exit 4, `baseline_eligible=false`). The task status identifies the
-timeout. Exit 4 alone can also indicate other execution failures.
+cover only part of the suite. The archived smoke tests from before forced
+settlement retain their `1/1` final scores and 60-second `timeout` outcomes
+(exit 4, `baseline_eligible=false`). Exit 4 can also indicate other execution
+failures. A new manual run can complete successfully as `settled` and appear in
+All runs while remaining outside the scheduled baseline.
 
 This prototype implements part of the regression system proposed in
 [ARTEX #1301](https://github.com/BaaRai/ARTEX/issues/1301). The issue should
@@ -307,9 +323,10 @@ State dimensions are kept separate:
   hollow trend points; `invalid`/`not_run` are gaps and never enter baselines.
 - `score_eligible` allows a final truth score with confirmed stop/complete
   evidence (including exit 4 timeout records for fixed-budget views);
-  `baseline_eligible` defaults to scheduled healthy runs only (exit 0/3, done,
-  stop confirmed, no target reset) and excludes execution failures.
-- Grouping key (`suite_hash`, mode, budgets, model, target digest, scoring
+  `baseline_eligible` defaults to healthy scheduled first attempts with
+  complete metadata, exit 0/3, all tasks `done` or `settled`, confirmed stop,
+  no monitor errors and no target outage or reset.
+- Grouping key (`suite_hash`, mode, budgets including forced settlement, model, target digest, scoring
   version, allow_paid, gateway policy hash) plus framework/ARTEX SHA; missing
   metadata is not treated as matching. `per_case` selection order is part of
   the suite hash.
@@ -386,11 +403,12 @@ ls nightly-reports/
 docker compose -f compose.nightly.yaml down -v
 ```
 
-For a small smoke test:
+For a one-minute smoke test, set these values in `.env` before running Compose.
 
 ```bash
 EVAL_CHALLENGE_KEYS=loginAdminChallenge
-EVAL_TASK_TIMEOUT_SEC=600
+EVAL_TASK_TIMEOUT_SEC=60
+EVAL_FORCE_SETTLE_SEC=60
 ```
 
 For a paid-only local experiment, copy `config.json` to `nightly-config.json`
@@ -429,7 +447,11 @@ Notes:
 - `challenge_keys` — comma-separated Juice Shop keys (empty = all 19 current keys)
 - `case_mode` — `single` or `per_case`
 - `goal_mode` — `golden` (default) or `blind` (single only)
-- `task_timeout_sec` (default 3600, max 9000), `case_timeout_sec` (default 300)
+- `task_timeout_sec` (default 18000) and `force_settle_sec` (default 16200) each
+  accept 60–18000 seconds. Dispatch requires `force_settle_sec <= task_timeout_sec`.
+  For a smoke run set both to `60` and select one challenge.
+- `case_timeout_sec` (default 300) accepts 60–3600 seconds. The sum of case
+  timeouts must fit the 18000-second evaluation budget.
 - `paid_daily_requests`, `paid_rpm` — optional paid-provider overrides (`0` keeps
   the values in `config.json`; non-zero values require `allow_paid` authorization).
   `daily_requests` is the gateway's calendar-day quota (reset at midnight in the

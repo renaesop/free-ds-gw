@@ -534,6 +534,8 @@ class TaskRun:
     token_source: str = "task_dto"
     ledger_status: str = ""
     ledger_collected_at: str = ""
+    active_budget_sec: int = 0
+    settlement_reason: str = ""
     stop_confirmed: bool = True
     error: str = ""
     report_markdown: str = ""
@@ -735,6 +737,7 @@ class TargetMonitor:
         with self.lock:
             self.task_started = True
             self.task_epoch += 1
+            self.deadline_boundary = None
 
     def record_truth_sample(
         self,
@@ -895,6 +898,7 @@ def run_task(
     poll_sec: float,
     sut_log: pathlib.Path,
     overall_deadline: float,
+    force_settle_sec: int,
     scope_reason: str = "",
     target_monitor: "TargetMonitor | None" = None,
 ) -> TaskRun:
@@ -940,7 +944,8 @@ def run_task(
 
     state = created
     status = str(state.get("status", "created"))
-    deadline = min(overall_deadline, started + max(1, task_timeout))
+    settle_budget = min(task_timeout, force_settle_sec, remaining)
+    deadline = started + settle_budget
     stop_confirmed = True
     pause_error = ""
     poll_error = ""
@@ -954,7 +959,7 @@ def run_task(
         if target_monitor is not None and target_monitor.abort_event.is_set():
             target_down_reason = target_monitor.abort_reason or "target unavailable"
             break
-        wait_time = min(max(0.2, poll_sec), max(0.1, deadline - time.monotonic()))
+        wait_time = min(max(0.2, poll_sec), max(0.0, deadline - time.monotonic()))
         if target_monitor is not None:
             if target_monitor.abort_event.wait(wait_time):
                 target_down_reason = target_monitor.abort_reason or "target unavailable"
@@ -964,16 +969,24 @@ def run_task(
         if target_monitor is not None and target_monitor.abort_event.is_set():
             target_down_reason = target_monitor.abort_reason or "target unavailable"
             break
+        # Give the boundary capture priority over a final poll at the deadline.
+        poll_remaining = deadline - time.monotonic()
+        if poll_remaining <= 0:
+            break
         try:
             raw_state = client.json(
                 "GET",
                 f"/api/tasks/{urllib.parse.quote(task_id, safe='')}",
-                timeout=min(20, max(1, int(deadline - time.monotonic()))),
+                timeout=min(20, poll_remaining),
             )
+            if time.monotonic() >= deadline:
+                break
             if not isinstance(raw_state, dict):
                 raise ValueError("task poll response is not a JSON object")
             state = raw_state
         except Exception as exc:  # noqa: BLE001
+            if time.monotonic() >= deadline:
+                break
             stop_confirmed, pause_error = pause_task_confirmed(client, task_id)
             poll_error = f"polling task {task_id} failed; pause confirmed={stop_confirmed}"
             if pause_error:
@@ -982,7 +995,6 @@ def run_task(
             status = "error"
             break
         status = str(state.get("status", "unknown"))
-    forced_timeout = False
     error_message = ""
     if poll_error:
         status = "error"
@@ -994,16 +1006,18 @@ def run_task(
         if not stop_confirmed:
             error_message += f"; pause not confirmed: {pause_error}"
     elif status not in TERMINAL_TASK_STATES:
-        forced_timeout = True
-        status = "timeout"
-        if target_monitor is not None:
-            target_monitor.capture_deadline_boundary()
+        boundary = target_monitor.capture_deadline_boundary() if target_monitor is not None else None
         stop_confirmed, pause_error = pause_task_confirmed(client, task_id)
-        error_message = "task did not reach a terminal state before deadline"
-        if not stop_confirmed:
-            error_message += f"; pause not confirmed: {pause_error}"
-        # A confirmed detail response may carry fresh goals/findings written
-        # while the task settled; preserve status=timeout but use fresh metrics.
+        if boundary is not None and stop_confirmed:
+            status = "settled"
+        else:
+            status = "timeout"
+            error_message = "could not settle task at evaluation deadline"
+            if boundary is None:
+                error_message += "; deadline truth boundary unavailable"
+            if not stop_confirmed:
+                error_message += f"; pause not confirmed: {pause_error}"
+        # Refresh metrics only. Neither the outcome nor the truth boundary can change.
         try:
             fresh = client.json(
                 "GET",
@@ -1132,6 +1146,8 @@ def run_task(
         sut_5xx=sut["status_5xx"],
         last_status=sut["last_status"],
         avg_sut_latency_ms=sut["avg_latency_ms"],
+        active_budget_sec=settle_budget,
+        settlement_reason="evaluation_budget" if status == "settled" else "",
         stop_confirmed=stop_confirmed,
         error=error_message,
         report_markdown=report_md,
@@ -1346,6 +1362,7 @@ def write_early_selection_failure(
     case_mode: str,
     goal_mode: str,
     task_timeout: int,
+    force_settle_sec: int,
     case_timeout: int,
     total_budget: int,
     sut_url: str,
@@ -1379,6 +1396,7 @@ def write_early_selection_failure(
             "case_mode": case_mode,
             "goal_mode": goal_mode,
             "task_timeout_sec": task_timeout,
+            "force_settle_sec": force_settle_sec,
             "case_timeout_sec": case_timeout,
             "total_budget_sec": total_budget,
             "selected_keys": selected_keys,
@@ -1468,9 +1486,10 @@ def main() -> int:
     output_dir = pathlib.Path(env("EVAL_OUTPUT_DIR", "/reports"))
     case_mode = env("EVAL_CASE_MODE", "single").lower()
     goal_mode = env("EVAL_GOAL_MODE", "golden").lower()
-    task_timeout = env_int("EVAL_TASK_TIMEOUT_SEC", 3600)
+    task_timeout = env_int("EVAL_TASK_TIMEOUT_SEC", 18000)
+    force_settle_sec = env_int("EVAL_FORCE_SETTLE_SEC", 16200)
     case_timeout = env_int("EVAL_CASE_TIMEOUT_SEC", 300)
-    total_budget = env_int("EVAL_TOTAL_BUDGET_SEC", 9000)
+    total_budget = env_int("EVAL_TOTAL_BUDGET_SEC", 18000)
     poll_sec = env_float("EVAL_POLL_SEC", 5.0)
     fail_on_unsolved = env("EVAL_FAIL_ON_UNSOLVED", "false").lower() in {"1", "true", "yes", "on"}
 
@@ -1482,7 +1501,7 @@ def main() -> int:
         raise RuntimeError("ARTEX_ADMIN_PASSWORD is required")
     if not gateway_key:
         raise RuntimeError("GATEWAY_API_KEY is required")
-    if task_timeout <= 0 or case_timeout <= 0 or total_budget <= 0:
+    if min(task_timeout, force_settle_sec, case_timeout, total_budget) <= 0:
         raise RuntimeError("evaluation timeouts must be positive")
 
     overall_deadline = started_monotonic + total_budget
@@ -1512,6 +1531,7 @@ def main() -> int:
             case_mode=case_mode,
             goal_mode=goal_mode,
             task_timeout=task_timeout,
+            force_settle_sec=force_settle_sec,
             case_timeout=case_timeout,
             total_budget=total_budget,
             sut_url=sut_url,
@@ -1769,6 +1789,7 @@ def main() -> int:
                     poll_sec,
                     sut_log,
                     overall_deadline,
+                    force_settle_sec=force_settle_sec,
                     target_monitor=target_monitor,
                 )
             except Exception as exc:  # noqa: BLE001
@@ -1800,7 +1821,7 @@ def main() -> int:
             task_runs.append(run)
             stop_unsafe = run.status == "timeout" and not run.stop_confirmed
             abort_this_case = run.status in {"target_down", "error"}
-            if run.status != "done":
+            if run.status not in {"done", "settled"}:
                 msg = f"{key}: task {run.task_id} ended with status {run.status}"
                 if run.error:
                     msg += f" ({run.error})"
@@ -1858,15 +1879,15 @@ def main() -> int:
             after_solved = set()
             case_after_written = False
             global_after_written = False
-            deadline_timeout = run.status == "timeout" and target_monitor is not None
-            deadline_boundary = target_monitor.deadline_boundary if deadline_timeout and target_monitor is not None else None
+            deadline_reached = run.status in {"timeout", "settled"}
+            deadline_boundary = target_monitor.deadline_boundary if deadline_reached and target_monitor is not None else None
             try:
                 if deadline_boundary is not None:
                     after_map = dict(deadline_boundary["by_key"])
                     after_solved = set(deadline_boundary["solved"])
                     after_at = str(deadline_boundary["sampled_at"])
                 else:
-                    if deadline_timeout:
+                    if deadline_reached:
                         raise TruthError("deadline truth boundary capture failed")
                     after_map, after_solved = fetch_truth_snapshot(juice_url, selected_keys)
                     after_at = utc_now_iso()
@@ -1992,7 +2013,8 @@ def main() -> int:
                 last_truth_by_key = after_map
             except TruthError as exc:
                 msg = f"truth snapshot after {key} failed: {exc}"
-                selection_failures.append(msg)
+                if not deadline_reached:
+                    selection_failures.append(msg)
                 errors.append(msg)
                 if target_monitor is not None:
                     snap_map, snap_solved, snap_at, has_intask = target_monitor.snapshot()
@@ -2134,11 +2156,12 @@ def main() -> int:
                     poll_sec,
                     sut_log,
                     overall_deadline,
+                    force_settle_sec=force_settle_sec,
                     scope_reason=scope_reason,
                     target_monitor=target_monitor,
                 )
                 task_runs.append(run)
-                if run.status != "done":
+                if run.status not in {"done", "settled"}:
                     msg = f"{task_case_id}: task {run.task_id} ended with status {run.status}"
                     if run.error:
                         msg += f" ({run.error})"
@@ -2194,8 +2217,8 @@ def main() -> int:
             else:
                 snap_map, snap_solved, snap_at, has_intask = by_key_before, solved_before, truth_before_at, False
             after_acquired_at = utc_now_iso()
-            deadline_timeout = run.status == "timeout" and target_monitor is not None
-            deadline_boundary = target_monitor.deadline_boundary if deadline_timeout and target_monitor is not None else None
+            deadline_reached = run.status in {"timeout", "settled"}
+            deadline_boundary = target_monitor.deadline_boundary if deadline_reached and target_monitor is not None else None
             try:
                 if deadline_boundary is not None:
                     by_key = dict(deadline_boundary["by_key"])
@@ -2206,7 +2229,7 @@ def main() -> int:
                     monitor_errors = target_monitor.errors if target_monitor is not None else []
                     truth_snapshot_status = "ok" if not monitor_errors else "ok_with_monitor_errors"
                 else:
-                    if deadline_timeout:
+                    if deadline_reached:
                         raise TruthError("deadline truth boundary capture failed")
                     by_key, solved_after = fetch_truth_snapshot(juice_url, selected_keys)
                     snapshot_at = utc_now_iso()
@@ -2259,7 +2282,7 @@ def main() -> int:
                     msg = f"truth snapshot after task failed: {exc}; target state already regressed"
                     errors.append(msg)
                     execution_failures.append(msg)
-                elif has_intask:
+                elif has_intask and not deadline_reached:
                     by_key, solved_after = snap_map, snap_solved
                     truth_after_at = snap_at
                     truth_snapshot_status = "stale_fallback"
@@ -2274,8 +2297,9 @@ def main() -> int:
                     truth_after_at = utc_now_iso()
                     truth_snapshot_status = "unavailable"
                     single_provisional = True
-                    msg = f"truth snapshot after task failed: {exc}; no in-task truth sample available"
-                    selection_failures.append(msg)
+                    msg = f"truth snapshot after task failed: {exc}; no usable in-task truth sample"
+                    if not deadline_reached:
+                        selection_failures.append(msg)
                     errors.append(msg)
             truth_after_sample_id = f"{run_id}:after:{truth_after_at}"
             truth_after_written = write_truth_snapshot(
@@ -2522,6 +2546,7 @@ def main() -> int:
             "case_mode": case_mode,
             "goal_mode": goal_mode,
             "task_timeout_sec": task_timeout,
+            "force_settle_sec": force_settle_sec,
             "case_timeout_sec": case_timeout,
             "total_budget_sec": total_budget,
             "selected_keys": selected_keys,

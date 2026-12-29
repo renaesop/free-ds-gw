@@ -119,7 +119,9 @@ EXCLUSION_REASONS = {
     "truth_evidence_missing", "target_reset", "target_down", "stop_not_confirmed",
     "task_not_done", "not_run", "unsupported_suite",
 } | FAILURE_REASONS
-TASK_STATUSES = {"done", "timeout", "error", "target_down", "paused", "cancelled", "not_run", "unknown"}
+COMPLETED_TASK_STATUSES = {"done", "settled"}
+SCORE_TASK_STATUSES = COMPLETED_TASK_STATUSES | {"timeout"}
+TASK_STATUSES = SCORE_TASK_STATUSES | {"error", "target_down", "paused", "cancelled", "not_run", "unknown"}
 CASE_STATES = {"solved", "unsolved", "unknown", "not_run", "pre_solved", "incidental", "incidental_late"}
 CERTIFIED_TRAFFIC_STATUSES = {"ok", "metrics_fallback"}
 
@@ -268,7 +270,8 @@ def meta_safe(meta_path: pathlib.Path) -> dict[str, Any]:
     out["artex_sha"] = safe_hash_or_none(raw.get("artex_sha"), SAFE_SHA_RE)
     out["started_at"] = norm_timestamp(raw.get("started_at") or raw.get("job_started_at"))
     out["exit_code"] = norm_int(raw.get("exit_code") if raw.get("exit_code") is not None else raw.get("evaluator_exit_code"), 0, 255)
-    out["task_timeout_sec"] = norm_int(raw.get("task_timeout_sec"), 60, 10800)
+    out["task_timeout_sec"] = norm_int(raw.get("task_timeout_sec"), 60, 18000)
+    out["force_settle_sec"] = norm_int(raw.get("force_settle_sec"), 60, 18000)
     out["case_timeout_sec"] = norm_int(raw.get("case_timeout_sec"), 60, 3600)
     out["total_budget_sec"] = norm_int(raw.get("total_budget_sec"), 60, 20000)
     out["case_mode"] = raw.get("case_mode") if raw.get("case_mode") in {"single", "per_case"} else None
@@ -362,6 +365,7 @@ def fallback_summary(
         case_mode=case_mode,
         goal_mode=goal_mode,
         task_timeout_sec=meta.get("task_timeout_sec") if meta else None,
+        force_settle_sec=meta.get("force_settle_sec") if meta else None,
         case_timeout_sec=meta.get("case_timeout_sec") if meta else None,
         total_budget_sec=meta.get("total_budget_sec") if meta else None,
         selected_keys=keys,
@@ -474,10 +478,10 @@ def base_summary(**kwargs: Any) -> dict[str, Any]:
         (status == "final" and truth_status in {"ok", "ok_with_monitor_errors"} and stopped is True)
         or (status == "provisional" and truth_status in {"ok", "ok_with_monitor_errors", "stale_fallback"})
     )
-    claim_allowed = claim_allowed and target_reset is not True and target_down is not True and selected > 0
-    if claim_allowed and not task_counts:
+    claim_allowed = claim_allowed and target_reset is False and target_down is False and selected > 0
+    if not task_counts or task_counts.keys() - SCORE_TASK_STATUSES:
         claim_allowed = False
-    if claim_allowed and any(k not in {"done", "timeout"} for k in task_counts):
+    if "settled" in task_counts and task_counts.keys() <= COMPLETED_TASK_STATUSES and stopped is not True:
         claim_allowed = False
     if claim_allowed and any(clean_states.get(k) in {"unknown", "not_run"} for k in selected_keys):
         claim_allowed = False
@@ -521,7 +525,8 @@ def base_summary(**kwargs: Any) -> dict[str, Any]:
         "scoring_version": scoring_version,
         "case_mode": case_mode if case_mode in {"single", "per_case"} else None,
         "goal_mode": goal_mode if goal_mode in {"golden", "blind"} else None,
-        "task_timeout_sec": norm_int(kwargs.get("task_timeout_sec"), 60, 10800),
+        "task_timeout_sec": norm_int(kwargs.get("task_timeout_sec"), 60, 18000),
+        "force_settle_sec": norm_int(kwargs.get("force_settle_sec"), 60, 18000),
         "case_timeout_sec": norm_int(kwargs.get("case_timeout_sec"), 60, 3600),
         "total_budget_sec": norm_int(kwargs.get("total_budget_sec"), 60, 20000),
         "selected_keys": selected_keys,
@@ -600,8 +605,8 @@ def base_summary(**kwargs: Any) -> dict[str, Any]:
         and stopped is True
         and selected > 0
         and bool(task_counts)
-        and target_reset is not True
-        and target_down is not True
+        and target_reset is False
+        and target_down is False
     )
     baseline_reasons: list[str] = []
     if event != "schedule":
@@ -616,7 +621,7 @@ def base_summary(**kwargs: Any) -> dict[str, Any]:
         baseline_reasons.append("stop_not_confirmed")
     if exit_code not in (0, 3):
         baseline_reasons.append("execution_failure")
-    if not task_counts or any(k != "done" for k in task_counts):
+    if not task_counts or task_counts.keys() - COMPLETED_TASK_STATUSES:
         baseline_reasons.append("task_not_done")
     if run_attempt != 1:
         baseline_reasons.append("rerun_attempt")
@@ -716,12 +721,10 @@ def project_summary_from_report(
         exclusion.append("target_down")
     if validity.get("stopping_confirmed") is not True:
         exclusion.append("stop_not_confirmed")
-    if any(st != "done" for st in raw_task_statuses):
+    if any(st not in COMPLETED_TASK_STATUSES for st in raw_task_statuses):
         exclusion.append("task_not_done")
     if not_run:
         exclusion.append("not_run")
-    if raw_task_statuses and raw_task_statuses[0] != "done":
-        pass
 
     artex_build = run.get("artex_build") if isinstance(run.get("artex_build"), dict) else {}
     artex_sha = safe_hash_or_none(artex_build.get("commit"), SAFE_SHA_RE) or meta.get("artex_sha")
@@ -771,6 +774,7 @@ def project_summary_from_report(
         case_mode=raw_settings.get("case_mode") or run.get("case_mode"),
         goal_mode=raw_settings.get("goal_mode") or run.get("goal_mode"),
         task_timeout_sec=raw_settings.get("task_timeout_sec") if raw_settings else run.get("task_timeout_sec"),
+        force_settle_sec=raw_settings.get("force_settle_sec", run.get("force_settle_sec", meta.get("force_settle_sec"))),
         case_timeout_sec=raw_settings.get("case_timeout_sec") if raw_settings else run.get("case_timeout_sec"),
         total_budget_sec=raw_settings.get("total_budget_sec") if raw_settings else run.get("total_budget_sec"),
         selected_keys=selected_keys,
@@ -1218,10 +1222,13 @@ def execution_badge(run: dict[str, Any]) -> str:
         return badge(f"Timeout · {exit_text}", "bad")
     if execution_failed(run):
         return badge(f"Failed · {exit_text}", "bad")
-    if counts and set(counts) != {"done"}:
+    if counts.keys() - COMPLETED_TASK_STATUSES:
         return badge(f"Task not done · {exit_text}", "warn")
+    if "settled" in counts and run.get("stopping_confirmed") is not True:
+        return badge(f"Unconfirmed · {exit_text}", "warn")
     if counts and code in (0, 3):
-        return badge(f"Done · {exit_text}", "ok")
+        outcome = "Settled" if "settled" in counts else "Done"
+        return badge(f"{outcome} · {exit_text}", "ok")
     return badge(f"Unconfirmed · {exit_text}", "warn")
 
 
@@ -1232,7 +1239,7 @@ def detail_notice(run: dict[str, Any]) -> str:
     return f"""<aside class="notice warn" id="run-notice">
     <h2>{esc(scope)} {execution_badge(run)} {badge("Baseline-ineligible", "warn")}</h2>
     <p>The truth-delta score covers only the selected challenges, which may be a subset of the suite.
-    Even a final score of 100% does not mean the task completed successfully. Timeouts and other execution failures exclude a run from the baseline.</p>
+    Done and settled are completed task outcomes. Manual runs, reruns and execution failures stay outside the scheduled baseline.</p>
   </aside>"""
 
 
@@ -1246,6 +1253,8 @@ def render_public_detail_html(detail: dict[str, Any], json_href: str = "detailed
     summary = detail.get("summary") or {}
     notice = detail_notice(summary)
     status = str(summary.get("scoring_status") or "unknown")
+    settle = summary.get("force_settle_sec")
+    settle_text = f" · settle={fint(settle)}s" if settle is not None else ""
     pass_text = f"{summary.get('newly_solved')}/{summary.get('selected')}" if summary.get("newly_solved") is not None else "N/A"
     pass_pct = fpct(summary.get("pass_rate"))
     cases = detail.get("cases") if isinstance(detail.get("cases"), list) else []
@@ -1320,7 +1329,7 @@ def render_public_detail_html(detail: dict[str, Any], json_href: str = "detailed
       <tr><td>Model (gateway alias) / gateway</td><td>{esc(summary.get('model'))} · free-ds-gw; actual upstream provider/tier/retries/throttling/quota not measured</td></tr>
       <tr><td>Traffic availability / source / discarded records</td><td>{esc(yes_no(summary.get('traffic_available')))} · {esc(summary.get('traffic_source'))} · {fint(summary.get('traffic_discarded_records'))}</td></tr>
       <tr><td>Truth monitor errors / incidental discoveries</td><td>{fint(summary.get('truth_monitor_error_count'))} · {fint(summary.get('incidental_solved_count'))}</td></tr>
-      <tr><td>Mode / budgets</td><td>case={esc(summary.get('case_mode'))} · goal={esc(summary.get('goal_mode'))} · task={fint(summary.get('task_timeout_sec'))}s · case={fint(summary.get('case_timeout_sec'))}s · total={fint(summary.get('total_budget_sec'))}s</td></tr>
+      <tr><td>Mode / budgets</td><td>case={esc(summary.get('case_mode'))} · goal={esc(summary.get('goal_mode'))} · task={fint(summary.get('task_timeout_sec'))}s{settle_text} · case={fint(summary.get('case_timeout_sec'))}s · total={fint(summary.get('total_budget_sec'))}s</td></tr>
       <tr><td>Suite hash</td><td><code>{esc(short(summary.get('suite_hash'), 16))}</code> · {fint(summary.get('selected'))} keys</td></tr>
       <tr><td>Failure reason</td><td>{esc(summary.get('failure_reason') or 'none')} · report generated {esc(yes_no(summary.get('report_generated')))}</td></tr>
     </tbody></table>
@@ -1360,7 +1369,7 @@ SUMMARY_KEYS = {
     "schema_version", "kind", "workflow_run_id", "run_attempt", "evaluation_run_id",
     "event", "started_at", "finished_at", "report_path", "framework_sha", "artex_sha",
     "target_digest", "model", "gateway_policy_hash", "allow_paid", "scoring_version",
-    "case_mode", "goal_mode", "task_timeout_sec", "case_timeout_sec", "total_budget_sec",
+    "case_mode", "goal_mode", "task_timeout_sec", "force_settle_sec", "case_timeout_sec", "total_budget_sec",
     "selected_keys", "suite_hash", "exit_code", "workflow_conclusion", "task_status_counts",
     "scoring_status", "truth_snapshot_status", "stopping_confirmed", "target_down",
     "target_reset", "not_run_count", "exclusion_reasons", "selected", "available",
@@ -1426,6 +1435,9 @@ def validate_summary(obj: Any) -> dict[str, Any]:
         raise ValueError("invalid scoring_status")
     if obj.get("truth_snapshot_status") not in TRUTH_STATUSES:
         raise ValueError("invalid truth_snapshot_status")
+    for field in ("task_timeout_sec", "force_settle_sec"):
+        if obj.get(field) is not None and norm_int(obj[field], 60, 18000) is None:
+            raise ValueError(f"invalid {field}")
     attempt_raw = obj.get("run_attempt")
     if not isinstance(attempt_raw, int) or isinstance(attempt_raw, bool) or attempt_raw < 1:
         raise ValueError("invalid run_attempt")
@@ -1508,8 +1520,10 @@ def validate_summary(obj: Any) -> dict[str, Any]:
             raise ValueError("score claim requires known case mode")
         if not clean_counts:
             raise ValueError("score claim requires task outcomes")
-        if any(k not in {"done", "timeout"} for k in clean_counts):
+        if any(k not in SCORE_TASK_STATUSES for k in clean_counts):
             raise ValueError("score claim has non-final task outcome")
+        if "settled" in clean_counts and "timeout" not in clean_counts and obj.get("stopping_confirmed") is not True:
+            raise ValueError("settled score requires confirmed stop")
         if status_raw == "final":
             if obj.get("stopping_confirmed") is not True or obj.get("target_down") is not False or obj.get("target_reset") is not False:
                 raise ValueError("final score requires confirmed stop and explicit healthy target flags")
@@ -1547,6 +1561,7 @@ def validate_summary(obj: Any) -> dict[str, Any]:
         case_mode=obj.get("case_mode"),
         goal_mode=obj.get("goal_mode"),
         task_timeout_sec=obj.get("task_timeout_sec"),
+        force_settle_sec=obj.get("force_settle_sec"),
         case_timeout_sec=obj.get("case_timeout_sec"),
         total_budget_sec=obj.get("total_budget_sec"),
         selected_keys=obj.get("selected_keys"),
@@ -1606,6 +1621,7 @@ def config_key(summary: dict[str, Any], *, strict: bool = True) -> str:
         "case_mode": summary.get("case_mode"),
         "goal_mode": summary.get("goal_mode"),
         "task_timeout_sec": summary.get("task_timeout_sec"),
+        "force_settle_sec": summary.get("force_settle_sec"),
         "case_timeout_sec": summary.get("case_timeout_sec"),
         "total_budget_sec": summary.get("total_budget_sec"),
         "selected_keys": summary.get("selected_keys"),
@@ -2248,9 +2264,16 @@ def archive_score_note(runs: list[dict[str, Any]]) -> str:
         if r.get("selected") == 1 and r.get("newly_solved") == 1 and r.get("scoring_status") == "final"
         and r.get("exit_code") == 4 and timeout_observed(r)
     )
+    settled = sum(
+        1 for r in runs if r.get("exit_code") == 0 and r.get("stopping_confirmed") is True
+        and "settled" in (r.get("task_status_counts") or {})
+        and r["task_status_counts"].keys() <= COMPLETED_TASK_STATUSES
+    )
+    note = (f'<p><strong>{fint(settled)} run{"s" if settled != 1 else ""} completed successfully '
+            'at the evaluation budget (settled · exit 0).</strong></p>') if settled else ""
     if not count:
-        return ""
-    return (f'<p><strong>{fint(count)} single-challenge run{"s" if count != 1 else ""} scored 1/1 (100%) and timed out (exit 4).</strong> '
+        return note
+    return note + (f'<p><strong>{fint(count)} single-challenge run{"s" if count != 1 else ""} scored 1/1 (100%) and timed out (exit 4).</strong> '
             'Timeouts are excluded from the baseline.</p>')
 
 
@@ -2267,7 +2290,7 @@ def render_all_runs_html(runs: list[dict[str, Any]]) -> str:
     </header>
     <aside class="notice">
       <h2>Score and execution are independent</h2>
-      <p>The truth-delta score counts newly solved challenges among those selected. Manual validation runs may cover only part of the suite. Check the execution column for task completion and the evaluator exit code.</p>
+      <p>The truth-delta score counts newly solved challenges among those selected. Manual validation runs may cover only part of the suite. Done means natural completion. Settled means the evaluator captured truth at the budget limit and confirmed the task stopped. Exit 3 indicates an unmet score threshold.</p>
       {archive_score_note(runs)}
     </aside>
     {render_history(runs, archive=True)}
@@ -2284,7 +2307,7 @@ def render_operational_counts(runs: list[dict[str, Any]], population: str) -> st
 
     def task_failed(r: dict[str, Any]) -> bool:
         counts = r.get("task_status_counts") or {}
-        return bool(counts) and any(k != "done" for k in counts)
+        return bool(counts.keys() - COMPLETED_TASK_STATUSES)
 
     def invalid_evidence(r: dict[str, Any]) -> bool:
         return r.get("scoring_status") in {"invalid", "not_run", "unknown"} or bool(r.get("failure_reason"))
@@ -2302,7 +2325,9 @@ def render_operational_counts(runs: list[dict[str, Any]], population: str) -> st
                 task_outcome_counts[str(status_name)] += count_value
     metrics = (
         ("Execution failure (exit not 0/3)", execution_failure_count),
-        ("Task not done", task_failure_count),
+        ("All tasks done naturally", sum(1 for r in runs if set(r.get("task_status_counts") or {}) == {"done"})),
+        ("Budget settlement observed", sum(1 for r in runs if "settled" in (r.get("task_status_counts") or {}))),
+        ("Task outside done/settled", task_failure_count),
         ("Explicit task timeout observed", timeout_count),
         ("Invalid/not-run evidence or failure record", invalid_evidence_count),
         ("Missing artifact placeholder", missing_artifact_count),
@@ -2364,10 +2389,11 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
     def healthy_completion(r: dict[str, Any]) -> bool:
         counts = r.get("task_status_counts") or {}
         return (
-            r.get("scoring_status") == "final"
+            r.get("score_eligible") is True
+            and r.get("scoring_status") == "final"
             and r.get("exit_code") in (0, 3)
             and bool(counts)
-            and all(k == "done" for k in counts)
+            and counts.keys() <= COMPLETED_TASK_STATUSES
             and r.get("stopping_confirmed") is True
             and r.get("target_reset") is not True
             and r.get("target_down") is not True
@@ -2380,12 +2406,13 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
             and r.get("scoring_status") == "final"
             and r.get("pass_rate") is not None
             and counts.get("timeout", 0) > 0
-            and all(k in {"done", "timeout"} for k in counts)
+            and all(k in SCORE_TASK_STATUSES for k in counts)
             and r.get("task_status_counts") != {}
         )
 
     group_runs = trend_runs
     healthy_runs = [r for r in group_runs if healthy_completion(r)]
+    settled_runs = sum(1 for r in healthy_runs if "settled" in r["task_status_counts"])
     fixed_budget_runs = [r for r in group_runs if fixed_budget_final(r)]
 
     latest_score_text = f"{latest.get('newly_solved')}/{latest.get('selected')}" if latest.get("newly_solved") is not None else "N/A"
@@ -2458,8 +2485,9 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
     <section class="card" id="outcomes">
       <h2>Outcome distributions and failure prevalence</h2>
       <p class="muted">Outcome medians below use only the {esc(group_label)}; operational failure counts cover all {fint(len(runs))} scheduled first attempts. Medians are final-status only and report effective n.</p>
+      <p>Healthy completions include {fint(len(healthy_runs) - settled_runs)} with all tasks done naturally and {fint(settled_runs)} with at least one settled task.</p>
       <div class="scroll" role="region" aria-label="Outcome distributions" tabindex="0"><table><thead><tr><th>Population (comparable group)</th><th>Runs</th><th>Median pass rate</th><th>Median tokens (ledger valid)</th><th>Denominator</th></tr></thead><tbody>
-        <tr><td>Healthy completion (final, exit 0/3, all tasks done, stop confirmed)</td><td>{fint(len(healthy_runs))}</td><td>{esc(med_col(healthy_runs, 'pass_rate', fpct))}</td><td>{fnum(median_or_none([r.get('total_tokens') for r in healthy_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok']), 1)} (n={fint(sum(1 for r in healthy_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok' and isinstance(r.get('total_tokens'), (int, float))))})</td><td>comparable group n={fint(len(group_runs))}</td></tr>
+        <tr><td>Healthy completion (final, exit 0/3, all tasks done or settled, stop confirmed)</td><td>{fint(len(healthy_runs))}</td><td>{esc(med_col(healthy_runs, 'pass_rate', fpct))}</td><td>{fnum(median_or_none([r.get('total_tokens') for r in healthy_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok']), 1)} (n={fint(sum(1 for r in healthy_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok' and isinstance(r.get('total_tokens'), (int, float))))})</td><td>comparable group n={fint(len(group_runs))}</td></tr>
         <tr><td>Fixed-budget final score-eligible (explicit task timeout, confirmed final truth)</td><td>{fint(len(fixed_budget_runs))}</td><td>{esc(med_col(fixed_budget_runs, 'pass_rate', fpct))}</td><td>{fnum(median_or_none([r.get('total_tokens') for r in fixed_budget_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok']), 1)} (n={fint(sum(1 for r in fixed_budget_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok' and isinstance(r.get('total_tokens'), (int, float))))})</td><td>comparable group n={fint(len(group_runs))}</td></tr>
       </tbody></table></div>
     </section>
@@ -2644,6 +2672,7 @@ def build_site(reports_dir: pathlib.Path, out_site: pathlib.Path, summary_md: pa
         lines = [
             "## ARTEX nightly archive",
             f"- Run: `{latest.get('evaluation_run_id')}` (workflow {latest.get('workflow_run_id')}, {latest.get('event')})",
+            f"- Tasks {', '.join(f'{k}={v}' for k, v in sorted(latest['task_status_counts'].items())) or 'unavailable'} · evaluator exit {latest.get('exit_code')}",
             f"- Score: {latest.get('newly_solved')}/{latest.get('selected')} ({fpct(latest.get('pass_rate'))}), status `{latest.get('scoring_status')}`, baseline eligible `{yes_no(latest.get('baseline_eligible'))}`",
             f"- Tokens: {fint(latest.get('total_tokens'))}, turns: {fint(latest.get('turns'))}, requests: {fint(latest.get('requests'))}, noise: {fpct(latest.get('error_ratio'))}",
             f"- Metadata complete: `{yes_no(summary_metadata_complete(latest))}`",

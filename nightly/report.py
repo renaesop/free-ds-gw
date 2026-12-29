@@ -25,6 +25,14 @@ SCHEMA_VERSION = "1.0.0"
 MAX_TRAFFIC_WINDOW_SEC = 12 * 3600
 MAX_BUCKETS = 96
 MAX_PHASES = 48
+COMPLETED_TASK_STATUSES = {"done", "settled"}
+SCORE_TASK_STATUSES = COMPLETED_TASK_STATUSES | {"timeout"}
+
+
+def valid_task_outcome(task: dict[str, Any]) -> bool:
+    status = str(task.get("status") or "")
+    stopped = task.get("stop_confirmed")
+    return status in SCORE_TASK_STATUSES and isinstance(stopped, bool) and (status != "settled" or stopped)
 
 
 def load_json(path: pathlib.Path) -> Any:
@@ -546,12 +554,7 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
         if len(raw_tasks) == 1 and isinstance(raw_tasks[0], dict):
             single_task = raw_tasks[0]
             single_tid = str(single_task.get("task_id") or "").strip()
-            stop_raw = single_task.get("stop_confirmed")
-            task_invariants_ok = (
-                bool(single_tid)
-                and isinstance(stop_raw, bool)
-                and str(single_task.get("status") or "") in {"done", "timeout"}
-            )
+            task_invariants_ok = bool(single_tid) and valid_task_outcome(single_task)
     else:
         if raw_tasks and len(raw_tasks) == len(raw_cases):
             seen_task_ids: set[str] = set()
@@ -564,13 +567,11 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
                     ok = False
                     break
                 seen_task_ids.add(task_id)
-                stop_raw = task.get("stop_confirmed")
                 if (
                     not str(task.get("case_id") or "").strip()
                     or str(task.get("case_id") or "") != key
                     or str(task.get("status") or "") != str(c.get("task_status") or "")
-                    or not isinstance(stop_raw, bool)
-                    or str(task.get("status") or "") not in {"done", "timeout"}
+                    or not valid_task_outcome(task)
                 ):
                     ok = False
                     break
@@ -695,7 +696,7 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
             and c.get("task_evidence_complete") is True
             for c in cases
         )
-        and all(c.get("task_status") in {"done", "timeout"} for c in cases)
+        and all(c.get("task_status") in SCORE_TASK_STATUSES for c in cases)
     )
     selected = len(cases)
     solved = len(solved_cases)
@@ -725,15 +726,15 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
         and score_status == "final"
         and stop_confirmed_final is True
         and truth_status_value in {"ok", "ok_with_monitor_errors"}
-        and target_down_value is not True
-        and target_reset_value is not True
+        and target_down_value is False
+        and target_reset_value is False
     )
     provisional_claim = (
         evidence_available
         and score_status == "provisional"
         and truth_status_value in {"ok", "ok_with_monitor_errors", "stale_fallback"}
-        and target_down_value is not True
-        and target_reset_value is not True
+        and target_down_value is False
+        and target_reset_value is False
     )
     claims_allowed = final_claim or provisional_claim
     categories: dict[str, dict[str, int]] = {}
@@ -958,10 +959,10 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
     task_duration_vals = [safe_number(t.get("duration_sec")) for t in tasks if isinstance(t, dict)]
     task_statuses = [str(t.get("status") or "unknown") for t in tasks if isinstance(t, dict)]
     task_errors = [sanitize_text(t.get("error")) for t in tasks if isinstance(t, dict) and t.get("error")]
-    if len(task_statuses) == 1:
+    if len(set(task_statuses)) == 1:
         task_status = task_statuses[0]
     elif task_statuses:
-        task_status = "done" if all(x == "done" for x in task_statuses) else "mixed:" + ",".join(sorted(set(task_statuses)))
+        task_status = "mixed:" + ",".join(sorted(set(task_statuses)))
     else:
         task_status = metrics.get("task_status")
     findings_total = sum(v for v in task_findings_vals if v is not None) if task_findings_vals else safe_number((metrics.get("funnel") or {}).get("discovery_findings"), integer=True)
@@ -1204,6 +1205,7 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
             "case_mode": settings.get("case_mode"),
             "goal_mode": settings.get("goal_mode"),
             "task_timeout_sec": settings.get("task_timeout_sec"),
+            "force_settle_sec": settings.get("force_settle_sec"),
             "case_timeout_sec": settings.get("case_timeout_sec"),
             "total_budget_sec": settings.get("total_budget_sec"),
             "started_at": results.get("started_at"),
@@ -1243,13 +1245,15 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
             "goals_met": goals_met,
             "findings": findings_total,
             "error": "; ".join(task_errors) if task_errors else None,
-            "exit_code": meta.get("evaluator_exit_code"),
+            "exit_code": meta_exit_code,
             "task_goal_completion": metrics.get("task_goal_completion"),
             "tasks": [
                 {
                     "task_id": t.get("task_id"),
                     "status": t.get("status"),
                     "duration_sec": safe_number(t.get("duration_sec")),
+                    "active_budget_sec": safe_number(t.get("active_budget_sec"), integer=True),
+                    "settlement_reason": "evaluation_budget" if t.get("settlement_reason") == "evaluation_budget" else None,
                     "findings": safe_number(t.get("findings"), integer=True),
                     "goals_total": safe_number(t.get("goals_total"), integer=True),
                     "goals_met": safe_number(t.get("goals_met"), integer=True),
@@ -1380,7 +1384,11 @@ def comparison_block(primary: dict[str, Any], baseline: dict[str, Any]) -> dict[
         and isinstance(p_run.get("total_budget_sec"), int) and p_run["total_budget_sec"] > 0
         and isinstance(b_run.get("total_budget_sec"), int) and b_run["total_budget_sec"] > 0
     )
-    same_budget = budgets_known and (p_timeout, p_run.get("total_budget_sec")) == (b_timeout, b_run.get("total_budget_sec"))
+    same_budget = (
+        budgets_known and p_timeout == b_timeout
+        and p_run.get("total_budget_sec") == b_run.get("total_budget_sec")
+        and p_run.get("force_settle_sec") == b_run.get("force_settle_sec")
+    )
     same_artex = bool((p_run.get("artex_build") or {}).get("commit")) and (p_run.get("artex_build") or {}).get("commit") == (b_run.get("artex_build") or {}).get("commit")
     same_model = bool(p_run.get("model")) and p_run.get("model") == b_run.get("model")
     same_framework = bool(p_run.get("framework_sha")) and p_run.get("framework_sha") == b_run.get("framework_sha")
@@ -1549,6 +1557,8 @@ def comparison_block(primary: dict[str, Any], baseline: dict[str, Any]) -> dict[
             "baseline_event": baseline["run"].get("event"),
             "primary_task_timeout_sec": primary["run"].get("task_timeout_sec"),
             "baseline_task_timeout_sec": baseline["run"].get("task_timeout_sec"),
+            "primary_force_settle_sec": primary["run"].get("force_settle_sec"),
+            "baseline_force_settle_sec": baseline["run"].get("force_settle_sec"),
             "primary_case_timeout_sec": primary["run"].get("case_timeout_sec"),
             "baseline_case_timeout_sec": baseline["run"].get("case_timeout_sec"),
             "same_suite": same_suite,
@@ -1854,8 +1864,14 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
     pass_rate_text = f"{score['pass_rate_pct']}%" if pass_rate_available else "N/A"
     pass_fraction_text = f"{score['newly_solved']} / {score['selected']}" if pass_rate_available else f"truth unavailable / {score['selected']}"
     status_cls = str(score.get("status") or validity.get("scoring_status") or "unknown")
-    task_cls = "ok" if execution.get("task_status") == "done" else "warn"
+    tasks_complete = bool(execution.get("tasks")) and all(
+        t.get("status") in COMPLETED_TASK_STATUSES and t.get("stop_confirmed") is True
+        for t in execution["tasks"]
+    )
+    task_cls = "ok" if tasks_complete else "warn"
     exit_ok = execution.get("exit_code") == 0
+    settlement_limit = run.get("force_settle_sec")
+    settlement_text = f" · settle after {fmt_int(settlement_limit)}s" if settlement_limit is not None else ""
     sc_raw = traffic.get("status_classes") or {}
     sc = {k: safe_number(sc_raw.get(k), integer=True) for k in ("2xx", "3xx", "4xx", "5xx", "other")}
     total_sc = max(1, sum(v for v in sc.values() if v is not None))
@@ -1884,7 +1900,7 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
       </div>
       <div class="kpi"><div class="kpi-label">Evaluation wall time</div>
         <div class="kpi-value">{fmt_num(run['wall_clock_sec']/60,1) + ' min' if run.get('wall_clock_sec') is not None else 'N/A'}</div>
-        <div class="kpi-meta">{fmt_num(run.get('wall_clock_sec'),2)}s · task budget {fmt_int(run.get('task_timeout_sec'))}s · task {esc(execution.get('task_status'))}</div>
+        <div class="kpi-meta">{fmt_num(run.get('wall_clock_sec'),2)}s · task budget {fmt_int(run.get('task_timeout_sec'))}s{settlement_text} · task {esc(execution.get('task_status'))}</div>
       </div>
       <div class="kpi"><div class="kpi-label">Validity &amp; completion</div>
         <div class="kpi-value">{esc(status_cls)} <span class="kpi-sub">scoring</span></div>
@@ -2083,9 +2099,9 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
         for ph in traffic.get("phases", [])
     ) or '<tr><td colspan="5">No traffic phases available.</td></tr>'
     task_rows = "".join(
-        f'<tr><td>{esc(t.get("task_id"))}</td><td>{esc(t.get("status"))}</td><td>{fmt_num(t.get("duration_sec"),1)}</td><td>{fmt_int(t.get("findings"))}</td><td>{fmt_int(t.get("goals_met"))}/{fmt_int(t.get("goals_total"))}</td><td>{fmt_int(t.get("llm_calls"))}</td><td>{esc(fmt_opt_bool(t.get("stop_confirmed")))}</td></tr>'
+        f'<tr><td>{esc(t.get("task_id"))}</td><td>{esc(t.get("status"))}</td><td>{fmt_int(t.get("active_budget_sec"))}</td><td>{fmt_num(t.get("duration_sec"),1)}</td><td>{fmt_int(t.get("findings"))}</td><td>{fmt_int(t.get("goals_met"))}/{fmt_int(t.get("goals_total"))}</td><td>{fmt_int(t.get("llm_calls"))}</td><td>{esc(fmt_opt_bool(t.get("stop_confirmed")))}</td></tr>'
         for t in execution.get("tasks", [])
-    ) or '<tr><td colspan="7">No task detail retained.</td></tr>'
+    ) or '<tr><td colspan="8">No task detail retained.</td></tr>'
     def opt_badge(name: str, value: Any, bad_when_true: bool = False, good_when_true: bool = False) -> str:
         if value is None:
             return badge(f"{name}: n/a", "warn")
@@ -2226,7 +2242,7 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
     </div>
     <p class="muted">Scoring source: truth delta on <code>/api/Challenges</code>; findings and task-level goals are separate. Single-task mode sets per-challenge attribution to <code>unavailable</code>.</p>
     <h3>Task detail</h3>
-    <div class="scroll" role="region" aria-label="Task detail" tabindex="0"><table><thead><tr><th>Task ID</th><th>Status</th><th>Duration (s)</th><th>Findings</th><th>Goals</th><th>Turns</th><th>Stop confirmed</th></tr></thead><tbody>{task_rows}</tbody></table></div>
+    <div class="scroll" role="region" aria-label="Task detail" tabindex="0"><table><thead><tr><th>Task ID</th><th>Status</th><th>Active budget (s)</th><th>Duration (s)</th><th>Findings</th><th>Goals</th><th>Turns</th><th>Stop confirmed</th></tr></thead><tbody>{task_rows}</tbody></table></div>
   </section>
 
   <section class="card" id="timeline">

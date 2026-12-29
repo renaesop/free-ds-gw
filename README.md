@@ -97,7 +97,9 @@ Latest full 19-challenge Juice Shop runs (truth-delta scoring from `/api/Challen
 
 The [nightly dashboard](https://renaesop.github.io/free-ds-gw/) shows only first attempts of scheduled runs. [All runs](https://renaesop.github.io/free-ds-gw/all-runs.html) also includes manual runs and retries. Manual validation may cover only part of the suite.
 
-**The truth-delta score and execution status are independent.** Each of the current public smoke tests selected one challenge and scored `1/1` (100%, `final`). The task still timed out at 60 seconds (exit 4), so each run is excluded from the baseline (`baseline_eligible=false`). These runs tested the evaluator, immutable evidence snapshots, archiving and Pages publication. The full-suite runs above predate the current per-case snapshot schema and are also excluded from the baseline.
+**The single-task timeout and total budget default to 5 hours.** At 4.5 hours the evaluator snapshots truth before stopping an active task. A confirmed stop with a valid snapshot counts as `settled`, a successful completion like `done`. Later solves do not count. If either step fails, the task times out (exit 4). For a one-minute manual check, set both `task_timeout_sec` and `force_settle_sec` to `60`.
+
+**Score and execution are independent.** A clean settlement normally exits 0 even with unsolved challenges. Enabling `fail_on_unsolved` makes a missed threshold exit 3. Healthy scheduled first attempts with complete metadata and final evidence can enter the baseline. The older archived smoke tests retain their `1/1` final scores and 60-second timeouts (exit 4). They remain outside the baseline, as do the full-suite runs above that predate per-case snapshots.
 
 This prototype covers only part of the regression system proposed in [ARTEX #1301](https://github.com/BaaRai/ARTEX/issues/1301). The issue should remain open.
 
