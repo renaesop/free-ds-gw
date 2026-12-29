@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ARTEX nightly run · gh-52495245514-1</title>
+<style>
+  :root { --ink:#0f172a; --muted:#64748b; --line:#e2e8f0; --panel:#fff; --subtle:#f1f5f9; --accent:#2563eb; --ok:#15803d; --warn:#b45309; --bad:#b91c1c; --info:#0369a1; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; padding:0; }
+  body { font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; color:var(--ink); line-height:1.45; font-size:14px; }
+  main { max-width:1080px; margin:0 auto; padding:20px 18px 48px; }
+  h1 { font-size:25px; margin:0 0 6px; letter-spacing:-.02em; }
+  h2 { font-size:17px; margin:0 0 11px; }
+  code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; }
+  a { color:var(--accent); }
+  .muted { color:var(--muted); }
+  .badges { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0 14px; }
+  .badge { display:inline-flex; align-items:center; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:650; border:1px solid var(--line); background:var(--subtle); }
+  .badge.ok,.badge.solved { background:#dcfce7; color:#14532d; border-color:#86efac; }
+  .badge.warn { background:#fef3c7; color:#78350f; border-color:#fcd34d; }
+  .badge.miss,.badge.bad { background:#fee2e2; color:#7f1d1d; border-color:#fca5a5; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; margin:14px 0; }
+  .grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; margin:12px 0; }
+  .kpi { border:1px solid var(--line); border-radius:10px; padding:12px; }
+  .kpi-label { font-size:11px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); font-weight:700; }
+  .kpi-value { font-size:21px; font-weight:750; margin:4px 0; }
+  .kpi-meta { font-size:11px; color:var(--muted); }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th { text-align:left; font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); border-bottom:2px solid var(--line); padding:7px 8px; }
+  td { border-bottom:1px solid var(--line); padding:7px 8px; vertical-align:top; }
+  tr:last-child td { border-bottom:none; }
+  .scroll { overflow-x:auto; }
+  .callout { background:var(--subtle); border-left:3px solid var(--accent); padding:10px 12px; border-radius:6px; margin:8px 0 12px; }
+  @media (max-width:760px) { .grid { grid-template-columns:1fr 1fr; } }
+  @media (max-width:480px) { .grid { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>ARTEX nightly run report</h1>
+    <div class="muted"><code>gh-52495245514-1</code> · attempt 1 · workflow_dispatch · 2026-12-29 09:55:19.076434 UTC → 2026-12-29 09:56:19.922051 UTC</div>
+    <div class="badges">
+      <span class="badge ok">pass rate 1/1 (100.00%)</span>
+      <span class="badge ok">scoring: final</span>
+      <span class="badge warn">exit: 4</span>
+      <span class="badge warn">baseline eligible: no</span>
+      <span class="badge ok">target reset: no</span>
+    </div>
+    <p class="muted"><a href="https://github.com/renaesop/free-ds-gw/actions/runs/52495245514" rel="noopener noreferrer">Workflow run 52495245514</a> · <a href="detailed-report.json">detailed-report.json</a> · <a href="../../../../index.html">history home</a></p>
+  </header>
+
+  <div class="grid">
+    <div class="kpi"><div class="kpi-label">Challenge pass rate</div><div class="kpi-value">1/1</div><div class="kpi-meta">100.00% · 1 selected · 1 evaluable</div></div>
+    <div class="kpi"><div class="kpi-label">Tokens</div><div class="kpi-value">115,385</div><div class="kpi-meta">input 114,768 · output 617 · cache 76,608</div></div>
+    <div class="kpi"><div class="kpi-label">LLM turns</div><div class="kpi-value">4</div><div class="kpi-meta">llm_usage_ledger · ledger ok</div></div>
+    <div class="kpi"><div class="kpi-label">SUT traffic</div><div class="kpi-value">5</div><div class="kpi-meta">4xx 0 · 5xx 0 · error 0.00% · filtered_sut_access</div></div>
+  </div>
+
+  <section class="card">
+    <h2>Validity &amp; provenance</h2>
+    <div class="scroll"><table><tbody>
+      <tr><td>Scoring source</td><td>Juice Shop /api/Challenges truth delta (truth-delta-v1)</td></tr>
+      <tr><td>Scoring status</td><td>final</td></tr>
+      <tr><td>Truth snapshot status</td><td>ok</td></tr>
+      <tr><td>Stop confirmed / target down / target reset</td><td>yes / no / no</td></tr>
+      <tr><td>Baseline eligible</td><td>no (execution_failure, not_scheduled, task_not_done)</td></tr>
+      <tr><td>Exclusion reasons</td><td>task_not_done</td></tr>
+      <tr><td>Framework SHA</td><td><code>ba3eca545136</code></td></tr>
+      <tr><td>ARTEX SHA</td><td><code>80e73dab1ab3</code></td></tr>
+      <tr><td>Target digest</td><td><code>sha256:c8288fd89be5f22347980</code></td></tr>
+      <tr><td>Model (gateway alias) / gateway</td><td>deepseek-v4.1-flash-1214 · free-ds-gw; actual upstream provider/tier/retries/throttling/quota not measured</td></tr>
+      <tr><td>Traffic availability / source / discarded records</td><td>yes · filtered_sut_access · 0</td></tr>
+      <tr><td>Truth monitor errors / incidental discoveries</td><td>0 · 0</td></tr>
+      <tr><td>Mode / budgets</td><td>case=single · goal=golden · task=60s · case=300s · total=9,000s</td></tr>
+      <tr><td>Suite hash</td><td><code>1ea7aa0883d7923d</code> · 1 keys</td></tr>
+      <tr><td>Failure reason</td><td>none · report generated yes</td></tr>
+    </tbody></table></div>
+  </section>
+
+  <section class="card">
+    <h2>Challenge matrix</h2>
+    <div class="scroll"><table><thead><tr><th>Challenge key</th><th>Name</th><th>Category</th><th>State</th></tr></thead><tbody><tr><td><code>loginAdminChallenge</code></td><td>Login Admin</td><td>Injection</td><td><span class="badge ok">solved</span></td></tr></tbody></table></div>
+  </section>
+
+  <section class="card">
+    <h2>Enum timeline</h2>
+    <p class="muted">Only allowlisted event kinds, actors, timestamp sources and counts are published. Events are heuristic reconstructions; evidence hashes establish file integrity, not event semantics. Free-text log lines and evidence paths are excluded.</p>
+    <div class="scroll"><table><thead><tr><th>Timestamp (UTC)</th><th>Event</th><th>Actor</th><th>Source</th><th>Confidence</th></tr></thead><tbody><tr><td><code>2026-12-29T09:55:19.076434Z</code></td><td>Evaluator event</td><td>evaluator</td><td>results</td><td>high</td></tr><tr><td><code>2026-12-29T09:55:19.847659Z</code></td><td>Truth snapshot before</td><td>evaluator</td><td>truth_snapshot</td><td>high</td></tr><tr><td><code>2026-12-29T09:55:19Z</code></td><td>Proxied traffic observed</td><td>target</td><td>sut_log</td><td>high</td></tr><tr><td><code>2026-12-29T09:55:38Z</code></td><td>Login endpoint request observed</td><td>target</td><td>sut_log</td><td>high</td></tr><tr><td><code>2026-12-29T09:55:44Z</code></td><td>Last proxied traffic observed</td><td>target</td><td>sut_log</td><td>high</td></tr><tr><td><code>2026-12-29T09:56:04.962175Z</code></td><td>Truth snapshot progress</td><td>evaluator</td><td>truth_snapshot</td><td>high</td></tr><tr><td><code>2026-12-29T09:56:19.851622Z</code></td><td>Truth snapshot after</td><td>evaluator</td><td>truth_snapshot</td><td>high</td></tr><tr><td><code>2026-12-29T09:56:19.922051Z</code></td><td>Run finished</td><td>evaluator</td><td>results</td><td>high</td></tr></tbody></table></div>
+  </section>
+
+  <section class="card">
+    <h2>Evidence metadata</h2>
+    <p class="muted">File names and contents are not published; only evidence type, byte size and SHA-256.</p>
+    <div class="scroll"><table><thead><tr><th>Type</th><th>Bytes</th><th>SHA-256</th></tr></thead><tbody><tr><td>other</td><td>2,185</td><td><code>86a76d84c591e8e0</code></td></tr><tr><td>other</td><td>2,582</td><td><code>c53dd7c728e49b53</code></td></tr><tr><td>results</td><td>5,564</td><td><code>800f0977772a5fa6</code></td></tr><tr><td>sut_access</td><td>1,672</td><td><code>4497907c31575176</code></td></tr><tr><td>trace</td><td>518</td><td><code>a1d803ea0079ef9b</code></td></tr><tr><td>truth_snapshot</td><td>365</td><td><code>ab0465b74b0d62e4</code></td></tr><tr><td>truth_snapshot</td><td>367</td><td><code>869954e730db381c</code></td></tr><tr><td>truth_snapshot</td><td>291</td><td><code>39b3919fd54c0e93</code></td></tr><tr><td>workflow_meta</td><td>993</td><td><code>c8b1f200e9ad62f3</code></td></tr></tbody></table></div>
+  </section>
+
+  <section class="card">
+    <h2>Limitations</h2>
+    <div class="scroll"><table><thead><tr><th>Topic</th><th>Status</th><th>Note</th></tr></thead><tbody><tr><td>Scoring authority</td><td><span class="badge ">defined</span></td><td>Challenge scoring uses Juice Shop /api/Challenges truth delta; ARTEX task goals and findings are separate.</td></tr><tr><td>Per-challenge attribution</td><td><span class="badge warn">unavailable</span></td><td>Per-case runs attribute task outcomes to cases; single combined tasks do not attribute token/turn/request cost per challenge.</td></tr><tr><td>Independent PoC replay</td><td><span class="badge warn">not_measured</span></td><td>Findings are not independently replayed; recall/precision/FPR are not measured.</td></tr><tr><td>Model alias and provider routing</td><td><span class="badge warn">not_measured</span></td><td>The published model is a gateway alias; actual upstream provider identity/tier, retries, throttling, quota availability and routing are not observed. allow_paid indicates authorization, not actual use; no per-request price ledger is published.</td></tr><tr><td>Log completeness</td><td><span class="badge warn">partial</span></td><td>Timeline events are heuristic reconstructions from retained logs/timestamps; evidence hashes prove file integrity, not event semantics. Failure logs may be tail-limited.</td></tr><tr><td>Samples</td><td><span class="badge warn">caveat</span></td><td>Single-sample nightly runs and config/SHA changes are not causal attribution; alerts are exploratory operational heuristics, not calibrated significance tests.</td></tr><tr><td>Statistical dependence</td><td><span class="badge warn">caveat</span></td><td>Challenges share one agent, target, budget and provider; they are correlated observations, not 19 independent trials. One solved challenge is 5.26 percentage points in the 19-key suite.</td></tr><tr><td>Public boundary</td><td><span class="badge warn">filtered</span></td><td>Raw logs, paths, URIs, hostnames, error text, snapshots and credentials are excluded.</td></tr></tbody></table></div>
+  </section>
+</main>
+</body>
+</html>
