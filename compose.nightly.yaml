@@ -149,11 +149,11 @@ services:
     mem_limit: 512m
     cpus: 0.5
     pids_limit: 256
-    # Deliberate RCE/DoS payloads can crash the distroless Node target (for
-    # example spawnSync /bin/sh ENOENT thrown from notevil). Restart the same
-    # container so its writable data/juiceshop.sqlite state is kept; bounded
-    # retries avoid a permanent crash loop.
-    restart: on-failure:5
+    # Do NOT auto-restart the scored target: Juice Shop runs
+    # sequelize.sync({force:true}) + datacreator() at startup, so a restart can
+    # reset challenge progress and silently invalidate truth-delta scoring.
+    # The evaluator's target monitor detects outages and aborts early instead.
+    restart: "no"
     logging: *default-logging
 
   sut:
@@ -223,7 +223,9 @@ services:
       EVAL_CASE_TIMEOUT_SEC: ${EVAL_CASE_TIMEOUT_SEC:-300}
       EVAL_TOTAL_BUDGET_SEC: ${EVAL_TOTAL_BUDGET_SEC:-9000}
       EVAL_POLL_SEC: ${EVAL_POLL_SEC:-5}
-      EVAL_TRUTH_MONITOR_SEC: ${EVAL_TRUTH_MONITOR_SEC:-60}
+      EVAL_TRUTH_MONITOR_SEC: ${EVAL_TRUTH_MONITOR_SEC:-15}
+      EVAL_TRUTH_MONITOR_TIMEOUT_SEC: ${EVAL_TRUTH_MONITOR_TIMEOUT_SEC:-5}
+      EVAL_TARGET_DOWN_FAILURES: ${EVAL_TARGET_DOWN_FAILURES:-3}
       EVAL_OUTPUT_DIR: /reports
       EVAL_FAIL_ON_UNSOLVED: ${EVAL_FAIL_ON_UNSOLVED:-false}
     volumes:

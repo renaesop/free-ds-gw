@@ -292,9 +292,11 @@ class TruthError(RuntimeError):
     pass
 
 
-def fetch_truth_snapshot(juice_url: str, required_keys: list[str]) -> tuple[dict[str, dict[str, Any]], set[str]]:
+def fetch_truth_snapshot(
+    juice_url: str, required_keys: list[str], timeout: float = 30.0
+) -> tuple[dict[str, dict[str, Any]], set[str]]:
     try:
-        items = fetch_challenges(juice_url)
+        items = fetch_challenges(juice_url, timeout=timeout)
     except Exception as exc:  # noqa: BLE001
         raise TruthError(f"truth API request failed: {exc}") from exc
     by_key = {str(item.get("key")): item for item in items if item.get("key")}
@@ -622,6 +624,130 @@ def write_truth_snapshot(
         pass
 
 
+class TargetMonitor:
+    """Background target-health/truth monitor shared by single and per-case modes."""
+
+    def __init__(
+        self,
+        juice_url: str,
+        sut_url: str,
+        selected_keys: list[str],
+        baseline_by_key: dict[str, dict[str, Any]],
+        baseline_solved: set[str],
+        output_dir: pathlib.Path,
+        run_id: str,
+        baseline_at: str,
+        interval_sec: float = 15.0,
+        timeout_sec: float = 5.0,
+        failure_threshold: int = 3,
+    ) -> None:
+        self.juice_url = juice_url
+        self.sut_url = sut_url
+        self.selected_keys = selected_keys
+        self.output_dir = output_dir
+        self.run_id = run_id
+        self.interval_sec = max(1.0, interval_sec)
+        self.timeout_sec = max(1.0, timeout_sec)
+        self.failure_threshold = max(1, failure_threshold)
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.abort_event = threading.Event()
+        self.by_key = dict(baseline_by_key)
+        self.solved = set(baseline_solved)
+        self.sampled_at = baseline_at
+        self.has_intask_sample = False
+        self.consecutive_failures = 0
+        self.target_reset = False
+        self.abort_reason = ""
+        self.errors: list[str] = []
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=max(10.0, self.timeout_sec + 5.0))
+            if self._thread.is_alive():
+                with self.lock:
+                    if len(self.errors) < 20:
+                        self.errors.append(f"{utc_now_iso()}: truth monitor did not stop within join timeout")
+
+    def snapshot(self) -> tuple[dict[str, dict[str, Any]], set[str], str, bool]:
+        with self.lock:
+            return dict(self.by_key), set(self.solved), self.sampled_at, self.has_intask_sample
+
+    def _append_error(self, message: str) -> None:
+        # Caller holds self.lock.
+        if len(self.errors) < 20:
+            self.errors.append(message)
+
+    def _record_failure_locked(self, reason: str) -> None:
+        self.consecutive_failures += 1
+        self._append_error(f"{utc_now_iso()}: {reason}")
+        if self.consecutive_failures >= self.failure_threshold and not self.abort_event.is_set():
+            self.abort_reason = (
+                f"target unavailable after {self.consecutive_failures} consecutive probe failures: {reason}"
+            )
+            self.abort_event.set()
+
+    def record_truth_sample(
+        self, by_key: dict[str, dict[str, Any]], solved: set[str], sampled_at: str
+    ) -> tuple[bool, str]:
+        """Validate and accept a truth sample; reject regressions without overwriting."""
+        with self.lock:
+            if self.stop_event.is_set():
+                return False, "monitor_stopped"
+            if self.target_reset:
+                return False, "target_reset"
+            regressed = sorted(key for key in self.solved if key not in solved)
+            if regressed:
+                self.target_reset = True
+                self.abort_reason = "target state regressed; previously solved keys became unsolved: " + ", ".join(regressed)
+                self._append_error(f"{utc_now_iso()}: {self.abort_reason}")
+                self.abort_event.set()
+                return False, "target_reset"
+            self.by_key = dict(by_key)
+            self.solved = set(solved)
+            self.sampled_at = sampled_at
+            self.has_intask_sample = True
+            self.consecutive_failures = 0
+            return True, "ok"
+
+    def _probe(self) -> None:
+        reason = ""
+        try:
+            by_key, solved = fetch_truth_snapshot(self.juice_url, self.selected_keys, timeout=self.timeout_sec)
+            # Also require the SUT path to the target to answer a known-good request.
+            sut_client = HttpClient(self.sut_url, timeout=self.timeout_sec, secrets=[])
+            code, _text, _headers = sut_client.request(
+                "GET",
+                "/rest/admin/application-version",
+                headers={"X-Eval-Probe": "1"},
+                timeout=self.timeout_sec,
+            )
+            if code != 200:
+                raise RuntimeError(f"SUT target probe returned HTTP {code}")
+        except Exception as exc:  # noqa: BLE001
+            reason = str(exc)
+        with self.lock:
+            if self.stop_event.is_set():
+                return
+            if reason:
+                self._record_failure_locked(reason)
+                return
+        sampled_at = utc_now_iso()
+        accepted, status = self.record_truth_sample(by_key, solved, sampled_at)
+        if accepted:
+            write_truth_snapshot(self.output_dir, self.run_id, "progress", sampled_at, by_key, self.selected_keys)
+
+    def _run(self) -> None:
+        while not self.stop_event.wait(self.interval_sec):
+            self._probe()
+
+
 def pause_task_confirmed(client: HttpClient, task_id: str, retry_seconds: float = 15.0) -> tuple[bool, str]:
     """Request pause and retry cleanup until ARTEX confirms it stopped the task.
 
@@ -676,12 +802,15 @@ def run_task(
     sut_log: pathlib.Path,
     overall_deadline: float,
     scope_reason: str = "",
+    target_monitor: "TargetMonitor | None" = None,
 ) -> TaskRun:
     start_line = count_sut_lines(sut_log)
     started = time.monotonic()
     remaining = int(overall_deadline - started)
     if remaining <= 0:
         raise RuntimeError("evaluation time budget exhausted before task start")
+    if target_monitor is not None and target_monitor.abort_event.is_set():
+        raise RuntimeError(f"target unavailable before task creation: {target_monitor.abort_reason}")
     task_timeout = max(1, min(int(timeout_sec), remaining))
     created = client.json(
         "POST",
@@ -716,27 +845,65 @@ def run_task(
     state = created
     status = str(state.get("status", "created"))
     deadline = min(overall_deadline, started + max(1, task_timeout) + 30)
-    while status not in TERMINAL_TASK_STATES and time.monotonic() < deadline:
-        time.sleep(min(max(0.2, poll_sec), max(0.1, deadline - time.monotonic())))
+    stop_confirmed = True
+    pause_error = ""
+    poll_error = ""
+    target_down_reason = ""
+    while (
+        status not in TERMINAL_TASK_STATES
+        and not poll_error
+        and not target_down_reason
+        and time.monotonic() < deadline
+    ):
+        if target_monitor is not None and target_monitor.abort_event.is_set():
+            target_down_reason = target_monitor.abort_reason or "target unavailable"
+            break
+        wait_time = min(max(0.2, poll_sec), max(0.1, deadline - time.monotonic()))
+        if target_monitor is not None:
+            if target_monitor.abort_event.wait(wait_time):
+                target_down_reason = target_monitor.abort_reason or "target unavailable"
+                break
+        else:
+            time.sleep(wait_time)
+        if target_monitor is not None and target_monitor.abort_event.is_set():
+            target_down_reason = target_monitor.abort_reason or "target unavailable"
+            break
         try:
-            state = client.json(
+            raw_state = client.json(
                 "GET",
                 f"/api/tasks/{urllib.parse.quote(task_id, safe='')}",
                 timeout=min(20, max(1, int(deadline - time.monotonic()))),
             )
+            if not isinstance(raw_state, dict):
+                raise ValueError("task poll response is not a JSON object")
+            state = raw_state
         except Exception as exc:  # noqa: BLE001
-            confirmed, pause_error = pause_task_confirmed(client, task_id)
-            detail = f"polling task {task_id} failed; pause confirmed={confirmed}"
+            stop_confirmed, pause_error = pause_task_confirmed(client, task_id)
+            poll_error = f"polling task {task_id} failed; pause confirmed={stop_confirmed}"
             if pause_error:
-                detail += f" ({pause_error})"
-            raise RuntimeError(f"{detail}: {exc}") from exc
+                poll_error += f" ({pause_error})"
+            poll_error += f": {exc}"
+            status = "error"
+            break
         status = str(state.get("status", "unknown"))
-    forced_timeout = status not in TERMINAL_TASK_STATES
-    stop_confirmed = True
-    pause_error = ""
-    if forced_timeout:
+    forced_timeout = False
+    error_message = ""
+    if poll_error:
+        status = "error"
+        error_message = poll_error
+    elif target_down_reason:
+        status = "target_down"
+        stop_confirmed, pause_error = pause_task_confirmed(client, task_id)
+        error_message = f"target unavailable during task: {target_down_reason}"
+        if not stop_confirmed:
+            error_message += f"; pause not confirmed: {pause_error}"
+    elif status not in TERMINAL_TASK_STATES:
+        forced_timeout = True
         status = "timeout"
         stop_confirmed, pause_error = pause_task_confirmed(client, task_id)
+        error_message = "task did not reach a terminal state before deadline"
+        if not stop_confirmed:
+            error_message += f"; pause not confirmed: {pause_error}"
         # A confirmed detail response may carry fresh goals/findings written
         # while the task settled; preserve status=timeout but use fresh metrics.
         try:
@@ -855,12 +1022,7 @@ def run_task(
         last_status=sut["last_status"],
         avg_sut_latency_ms=sut["avg_latency_ms"],
         stop_confirmed=stop_confirmed,
-        error=(
-            "task did not reach a terminal state before deadline"
-            + ("" if stop_confirmed else f"; pause not confirmed: {pause_error}")
-            if forced_timeout
-            else ""
-        ),
+        error=error_message,
         report_markdown=report_md,
         findings_payload=findings_payload,
     )
@@ -991,7 +1153,11 @@ def render_markdown(summary: dict[str, Any]) -> str:
         f"- **Independently evaluable cases**: {metrics['independently_evaluable']} / {metrics['total']}",
         f"- **Scoring source**: {metrics.get('scoring_source', 'truth delta')}",
         f"- **Scoring status**: {metrics.get('scoring_status', 'final')}"
-        + (f" (stopping not confirmed; provisional score)" if metrics.get('scoring_status') == 'provisional' else ""),
+        + (
+            " (provisional score; stale/unconfirmed evidence)"
+            if metrics.get('scoring_status') == 'provisional'
+            else (" (invalid score; missing/regressed truth evidence)" if metrics.get('scoring_status') == 'invalid' else "")
+        ),
         f"- **Stopping confirmed**: {fmt(metrics.get('stopping_confirmed'))}",
         f"- **Truth snapshots**: before={summary.get('truth_snapshots', {}).get('before_at') or '-'} "
         f"after={summary.get('truth_snapshots', {}).get('after_at') or '-'} "
@@ -1096,6 +1262,8 @@ def write_early_selection_failure(
         "truth_snapshots": {"before_at": "", "after_at": ""},
         "truth_snapshot_status": "not_available",
         "truth_monitor_errors": [],
+        "target_down": False,
+        "target_reset": False,
         "settings": {
             "case_mode": case_mode,
             "goal_mode": goal_mode,
@@ -1116,6 +1284,8 @@ def write_early_selection_failure(
             "task_goal_completion": {"goals_total": 0, "goals_met": 0, "note": "not run"},
             "scoring_status": "not_run",
             "truth_snapshot_status": "not_available",
+            "target_down": False,
+            "target_reset": False,
             "stopping_confirmed": None,
             "turns": 0,
             "input_tokens": 0,
@@ -1302,6 +1472,23 @@ def main() -> int:
             case_mode=case_mode, goal_mode=goal_mode,
         )
 
+    target_monitor: TargetMonitor | None = None
+    if not selection_failures:
+        target_monitor = TargetMonitor(
+            juice_url=juice_url,
+            sut_url=sut_url,
+            selected_keys=selected_keys,
+            baseline_by_key=by_key_before,
+            baseline_solved=solved_before,
+            output_dir=output_dir,
+            run_id=run_id,
+            baseline_at=truth_before_at,
+            interval_sec=float(env_int("EVAL_TRUTH_MONITOR_SEC", 15)),
+            timeout_sec=float(env_int("EVAL_TRUTH_MONITOR_TIMEOUT_SEC", 5)),
+            failure_threshold=env_int("EVAL_TARGET_DOWN_FAILURES", 3),
+        )
+        target_monitor.start()
+
     if selection_failures:
         for key in list(dict.fromkeys(selected_keys)):
             challenge = by_key_before.get(key) or {}
@@ -1349,17 +1536,46 @@ def main() -> int:
                 partial("running")
                 continue
             try:
-                _, before_solved = fetch_truth_snapshot(juice_url, selected_keys)
+                before_map, before_solved = fetch_truth_snapshot(juice_url, selected_keys)
+                if target_monitor is not None:
+                    accepted, _sample_status = target_monitor.record_truth_sample(
+                        before_map, before_solved, utc_now_iso()
+                    )
+                    if not accepted:
+                        msg = f"truth snapshot before {key} rejected: {target_monitor.abort_reason or 'target state regressed'}"
+                        errors.append(msg)
+                        selection_failures.append(msg)
+                        truth_snapshot_status = "target_reset" if target_monitor.target_reset else "unavailable"
+                        case_records.append(
+                            {
+                                "case_id": key,
+                                "name": challenge.get("name", ""),
+                                "category": challenge.get("category", ""),
+                                "solved": False,
+                                "provisional": True,
+                                "independently_evaluable": False,
+                                "task_status": "not_run",
+                                "error": msg,
+                            }
+                        )
+                        abort_reason = f"{key}: target truth continuity failed"
+                        partial("selection_failed")
+                        break
             except TruthError as exc:
                 msg = f"truth snapshot before {key} failed: {exc}"
                 selection_failures.append(msg)
                 errors.append(msg)
+                snap_map, snap_solved, snap_at, has_intask = (
+                    target_monitor.snapshot() if target_monitor is not None else ({}, set(), "", False)
+                )
+                truth_snapshot_status = "stale_fallback" if has_intask else "unavailable"
                 case_records.append(
                     {
                         "case_id": key,
                         "name": challenge.get("name", ""),
                         "category": challenge.get("category", ""),
                         "solved": False,
+                        "provisional": True,
                         "independently_evaluable": False,
                         "task_status": "not_run",
                         "error": str(exc),
@@ -1381,6 +1597,7 @@ def main() -> int:
                     poll_sec,
                     sut_log,
                     overall_deadline,
+                    target_monitor=target_monitor,
                 )
             except Exception as exc:  # noqa: BLE001
                 msg = f"{key}: {exc}"
@@ -1404,6 +1621,7 @@ def main() -> int:
                 break
             task_runs.append(run)
             stop_unsafe = run.status == "timeout" and not run.stop_confirmed
+            abort_this_case = run.status in {"target_down", "error"}
             if run.status != "done":
                 msg = f"{key}: task {run.task_id} ended with status {run.status}"
                 if run.error:
@@ -1415,8 +1633,74 @@ def main() -> int:
                 abort_reason = f"{key}: timeout with unconfirmed task stop"
                 execution_failures.append(msg)
                 errors.append(msg)
+            if abort_this_case:
+                if target_monitor is not None:
+                    snap_map, snap_solved, snap_at, has_intask = target_monitor.snapshot()
+                    if target_monitor.target_reset:
+                        truth_snapshot_status = "target_reset"
+                    else:
+                        truth_snapshot_status = "stale_fallback" if has_intask else "unavailable"
+                    if snap_at:
+                        truth_after_at = snap_at
+                        if snap_map:
+                            write_truth_snapshot(output_dir, run_id, "after", snap_at, snap_map, selected_keys)
+                case_records.append(
+                    {
+                        "case_id": key,
+                        "name": challenge.get("name", ""),
+                        "category": challenge.get("category", ""),
+                        "solved": False,
+                        "provisional": True,
+                        "independently_evaluable": False,
+                        "task_id": run.task_id,
+                        "task_status": run.status,
+                        "duration_sec": run.duration_sec,
+                        "input_tokens": run.input_tokens,
+                        "output_tokens": run.output_tokens,
+                        "cache_read_tokens": run.cache_read_tokens,
+                        "llm_calls": run.llm_calls,
+                        "findings": run.findings,
+                        "goals_total": run.goals_total,
+                        "goals_met": run.goals_met,
+                        "sut_requests": run.sut_requests,
+                        "sut_4xx": run.sut_4xx,
+                        "sut_5xx": run.sut_5xx,
+                        "last_status": run.last_status,
+                        "avg_sut_latency_ms": run.avg_sut_latency_ms,
+                        "error": run.error or f"task ended with status {run.status}",
+                    }
+                )
+                abort_reason = f"{key}: {run.error or ('target unavailable' if run.status == 'target_down' else 'task polling failed')}"
+                partial("running")
+                break
             try:
                 after_map, after_solved = fetch_truth_snapshot(juice_url, selected_keys)
+                if target_monitor is not None:
+                    accepted, _sample_status = target_monitor.record_truth_sample(
+                        after_map, after_solved, utc_now_iso()
+                    )
+                    if not accepted:
+                        msg = f"truth snapshot after {key} rejected: {target_monitor.abort_reason or 'target state regressed'}"
+                        errors.append(msg)
+                        execution_failures.append(msg)
+                        selection_failures.append(msg)
+                        truth_snapshot_status = "target_reset" if target_monitor.target_reset else "unavailable"
+                        case_records.append(
+                            {
+                                "case_id": key,
+                                "name": challenge.get("name", ""),
+                                "category": challenge.get("category", ""),
+                                "solved": False,
+                                "provisional": True,
+                                "independently_evaluable": False,
+                                "task_id": run.task_id,
+                                "task_status": run.status,
+                                "error": msg,
+                            }
+                        )
+                        abort_reason = f"{key}: target truth continuity failed"
+                        partial("selection_failed")
+                        break
                 last_truth_by_key = after_map
                 truth_after_at = utc_now_iso()
                 write_truth_snapshot(output_dir, run_id, "after", truth_after_at, after_map, selected_keys)
@@ -1424,12 +1708,18 @@ def main() -> int:
                 msg = f"truth snapshot after {key} failed: {exc}"
                 selection_failures.append(msg)
                 errors.append(msg)
+                if target_monitor is not None:
+                    snap_map, snap_solved, snap_at, has_intask = target_monitor.snapshot()
+                    truth_snapshot_status = "stale_fallback" if has_intask else "unavailable"
+                    if snap_at:
+                        truth_after_at = snap_at
                 case_records.append(
                     {
                         "case_id": key,
                         "name": challenge.get("name", ""),
                         "category": challenge.get("category", ""),
                         "solved": False,
+                        "provisional": True,
                         "independently_evaluable": False,
                         "task_id": run.task_id,
                         "task_status": run.status,
@@ -1509,45 +1799,6 @@ def main() -> int:
     else:
         selected_for_goal = available
         goal = build_goal(selected_for_goal, sut_url, goal_mode)
-        monitor_interval = max(10, env_int("EVAL_TRUTH_MONITOR_SEC", 60))
-        monitor_stop = threading.Event()
-        monitor_lock = threading.Lock()
-        monitor_state: dict[str, Any] = {
-            "by_key": by_key_before,
-            "solved": set(solved_before),
-            "sampled_at": truth_before_at,
-        }
-
-        def truth_monitor() -> None:
-            while not monitor_stop.wait(monitor_interval):
-                try:
-                    sampled_map, sampled_solved = fetch_truth_snapshot(juice_url, selected_keys)
-                except Exception as exc:  # noqa: BLE001
-                    with monitor_lock:
-                        if len(truth_monitor_errors) < 20:
-                            truth_monitor_errors.append(f"{utc_now_iso()}: {exc}")
-                    continue
-                sampled_at = utc_now_iso()
-                with monitor_lock:
-                    monitor_state["by_key"] = sampled_map
-                    monitor_state["solved"] = sampled_solved
-                    monitor_state["sampled_at"] = sampled_at
-                write_truth_snapshot(output_dir, run_id, "progress", sampled_at, sampled_map, selected_keys)
-
-        monitor_thread = None
-        if selected_for_goal:
-            monitor_thread = threading.Thread(target=truth_monitor, daemon=True)
-            monitor_thread.start()
-
-        def stop_truth_monitor() -> None:
-            monitor_stop.set()
-            if monitor_thread is not None:
-                monitor_thread.join(timeout=10)
-                if monitor_thread.is_alive():
-                    with monitor_lock:
-                        if len(truth_monitor_errors) < 20:
-                            truth_monitor_errors.append(f"{utc_now_iso()}: truth monitor did not stop within 10s")
-
         remaining = remaining_budget()
         run = None
         if goal_mode == "blind":
@@ -1578,6 +1829,7 @@ def main() -> int:
                     sut_log,
                     overall_deadline,
                     scope_reason=scope_reason,
+                    target_monitor=target_monitor,
                 )
                 task_runs.append(run)
                 if run.status != "done":
@@ -1590,8 +1842,8 @@ def main() -> int:
                 msg = f"{task_case_id}: {exc}"
                 errors.append(msg)
                 execution_failures.append(msg)
-        stop_truth_monitor()
         if run is None:
+            truth_snapshot_status = "unavailable"
             execution_error = execution_failures[-1] if execution_failures else f"{task_case_id}: task was not started"
             for key in selected_keys:
                 challenge = by_key_before.get(key) or {}
@@ -1623,34 +1875,68 @@ def main() -> int:
                 )
             partial("running")
         else:
-            single_provisional = bool(run.status == "timeout" and not run.stop_confirmed)
+            monitor_reset = bool(target_monitor is not None and target_monitor.target_reset)
+            monitor_down = bool(target_monitor is not None and target_monitor.abort_event.is_set())
+            single_provisional = bool(
+                not run.stop_confirmed or monitor_down or monitor_reset or run.status == "target_down"
+            )
+            if target_monitor is not None:
+                snap_map, snap_solved, snap_at, has_intask = target_monitor.snapshot()
+            else:
+                snap_map, snap_solved, snap_at, has_intask = by_key_before, solved_before, truth_before_at, False
             try:
                 by_key, solved_after = fetch_truth_snapshot(juice_url, selected_keys)
-                last_truth_by_key = by_key
-                truth_snapshot_status = "ok" if not truth_monitor_errors else "ok_with_monitor_errors"
-                truth_after_at = utc_now_iso()
+                if monitor_reset:
+                    by_key, solved_after = snap_map, snap_solved
+                    truth_after_at = snap_at
+                    truth_snapshot_status = "target_reset"
+                    single_provisional = True
+                    msg = "final truth snapshot rejected: target state regressed during run"
+                    errors.append(msg)
+                    execution_failures.append(msg)
+                else:
+                    accepted = True
+                    if target_monitor is not None:
+                        accepted, _sample_status = target_monitor.record_truth_sample(
+                            by_key, solved_after, utc_now_iso()
+                        )
+                    if not accepted:
+                        by_key, solved_after, truth_after_at, _has = target_monitor.snapshot()
+                        truth_snapshot_status = "target_reset"
+                        single_provisional = True
+                        msg = "final truth snapshot rejected: target state regressed"
+                        errors.append(msg)
+                        execution_failures.append(msg)
+                    else:
+                        last_truth_by_key = by_key
+                        truth_after_at = utc_now_iso()
+                        monitor_errors = target_monitor.errors if target_monitor is not None else []
+                        truth_snapshot_status = "ok" if not monitor_errors else "ok_with_monitor_errors"
             except TruthError as exc:
-                with monitor_lock:
-                    fallback_map = dict(monitor_state.get("by_key") or {})
-                    fallback_solved = set(monitor_state.get("solved") or set())
-                    fallback_at = str(monitor_state.get("sampled_at") or truth_before_at)
-                if fallback_map:
-                    by_key, solved_after = fallback_map, fallback_solved
-                    last_truth_by_key = by_key
+                if monitor_reset or (target_monitor is not None and target_monitor.target_reset):
+                    by_key, solved_after = snap_map, snap_solved
+                    truth_after_at = snap_at
+                    truth_snapshot_status = "target_reset"
+                    single_provisional = True
+                    msg = f"truth snapshot after task failed: {exc}; target state already regressed"
+                    errors.append(msg)
+                    execution_failures.append(msg)
+                elif has_intask:
+                    by_key, solved_after = snap_map, snap_solved
+                    truth_after_at = snap_at
                     truth_snapshot_status = "stale_fallback"
-                    truth_after_at = fallback_at
                     single_provisional = True
                     msg = (
-                        f"truth snapshot after task failed: {exc}; using last truth monitor snapshot "
-                        f"at {fallback_at}"
+                        f"truth snapshot after task failed: {exc}; using last in-task truth monitor "
+                        f"snapshot at {snap_at}"
                     )
                     errors.append(msg)
                 else:
                     by_key, solved_after = {}, set()
-                    truth_snapshot_status = "unavailable"
                     truth_after_at = utc_now_iso()
+                    truth_snapshot_status = "unavailable"
                     single_provisional = True
-                    msg = f"truth snapshot after task failed: {exc}"
+                    msg = f"truth snapshot after task failed: {exc}; no in-task truth sample available"
                     selection_failures.append(msg)
                     errors.append(msg)
             write_truth_snapshot(output_dir, run_id, "after", truth_after_at, by_key, selected_keys)
@@ -1715,6 +2001,14 @@ def main() -> int:
                 )
             partial("running")
 
+    if target_monitor is not None:
+        target_monitor.stop()
+        truth_monitor_errors = list(target_monitor.errors[-20:])
+        if target_monitor.target_reset:
+            truth_snapshot_status = "target_reset"
+        elif target_monitor.abort_event.is_set() and truth_snapshot_status in {"ok", "ok_with_monitor_errors"}:
+            truth_snapshot_status = "stale_fallback" if target_monitor.has_intask_sample else "unavailable"
+
     # SUT records for this run only; whitelist fields before copying to /reports.
     sut_allowed = {
         "ts",
@@ -1731,6 +2025,7 @@ def main() -> int:
         "user_agent",
         "sut_action",
         "matched_rule",
+        "probe",
     }
     try:
         raw_sut = sut_log.read_text(encoding="utf-8", errors="replace")
@@ -1749,7 +2044,11 @@ def main() -> int:
             continue
         if not isinstance(parsed, dict):
             continue
-        sut_records.append({key: parsed.get(key) for key in sut_allowed if key in parsed})
+        record = {key: parsed.get(key) for key in sut_allowed if key in parsed}
+        if record.get("probe") == "1":
+            continue  # evaluator health probes are not target traffic
+        record.pop("probe", None)
+        sut_records.append(record)
     sut_records = scrub(sut_records, secrets)
     try:
         atomic_write(
@@ -1798,9 +2097,15 @@ def main() -> int:
         token_source = next(iter(token_sources))
     else:
         token_source = "mixed"
-    provisional_any = any(not r.stop_confirmed for r in task_runs) or any(bool(c.get("provisional")) for c in case_records)
+    target_down = bool(target_monitor is not None and target_monitor.abort_event.is_set())
+    target_reset = bool(target_monitor is not None and target_monitor.target_reset) or truth_snapshot_status == "target_reset"
+    provisional_any = (
+        any(not r.stop_confirmed for r in task_runs)
+        or any(bool(c.get("provisional")) for c in case_records)
+        or target_down
+    )
     stopping_confirmed = all(r.stop_confirmed for r in task_runs) if task_runs else None
-    if truth_snapshot_status == "unavailable":
+    if truth_snapshot_status in {"unavailable", "target_reset"} or target_reset:
         scoring_status = "invalid"
     elif provisional_any or truth_snapshot_status == "stale_fallback":
         scoring_status = "provisional"
@@ -1821,6 +2126,8 @@ def main() -> int:
         "truth_snapshots": {"before_at": truth_before_at, "after_at": truth_after_at},
         "truth_snapshot_status": truth_snapshot_status,
         "truth_monitor_errors": truth_monitor_errors[-20:],
+        "target_down": target_down,
+        "target_reset": target_reset,
         "settings": {
             "case_mode": case_mode,
             "goal_mode": goal_mode,
@@ -1840,6 +2147,8 @@ def main() -> int:
             "scoring_source": "Juice Shop /api/Challenges truth delta (authoritative)",
             "scoring_status": scoring_status,
             "truth_snapshot_status": truth_snapshot_status,
+            "target_down": target_down,
+            "target_reset": target_reset,
             "stopping_confirmed": stopping_confirmed,
             "task_goal_completion": {
                 "goals_total": total_task_goals,

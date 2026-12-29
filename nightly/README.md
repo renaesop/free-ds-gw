@@ -91,7 +91,12 @@ silently skipping them.
   state; ARTEX HTTP 409 cleanup responses are retried within a bounded deadline
   (`paused=true` alone is not enough), and if cleanup remains unconfirmed the loop
   stops, remaining cases are marked `not_run` with the actual reason, and partial
-  results are preserved.
+  results are preserved. A shared target monitor runs in both single and per-case
+  modes (default 15s interval, 5s probe timeout, 3 consecutive failures); it probes
+  both direct truth and a known-good request through the SUT, excludes probe rows
+  from published SUT stats, and pauses/aborts the active task with status
+  `target_down` once the threshold is reached. Per-case runs abort remaining cases
+  even if pause succeeds.
 - `EVAL_GOAL_MODE=golden` (default): the goal lists the selected challenge names,
   categories and descriptions after converting Juice Shop HTML to plain text (markup
   removed, entities decoded once, whitespace normalized). This discloses the target
@@ -123,15 +128,19 @@ The report includes:
   proof. Findings recorded by ARTEX are distinct from independently replayed evidence;
   the final report is fetched opportunistically and is not retained in results.
 - Each run writes `*-truth-before.json` and `*-truth-after.json` snapshots (selected
-  keys + sample timestamp) and records `truth_snapshots` in results. Single mode
-  also runs a monitor every `EVAL_TRUTH_MONITOR_SEC` (default 60s), writes
-  `*-truth-progress.json`, and keeps the last good snapshot: if the final truth
-  lookup fails (for example because the target container crashed), scoring uses
+  keys + sample timestamp) and records `truth_snapshots` in results. Both modes use
+  the shared target monitor, which writes `*-truth-progress.json` and keeps the
+  last validated in-task snapshot: if the final truth lookup fails, scoring uses
   that snapshot with `truth_snapshot_status=stale_fallback` and
-  `scoring_status=provisional`; if no snapshot exists, scoring is `invalid`.
-  If a timed-out task's stop is not confirmed, `scoring_status=provisional`;
-  individual cases and trace rows carry `provisional=true` and trace rows carry
-  `attribution` (`per_case` or `unavailable`) plus `task_error`.
+  `scoring_status=provisional`; a baseline-only sample is not accepted as post-task
+  evidence and yields `unavailable`/`invalid`. Any previously solved key reverting
+  to unsolved is rejected before replacing the snapshot, sets sticky
+  `target_reset`, and makes scoring `invalid`. Precedence is `invalid` (missing
+  usable evidence or target reset) > `provisional` (stale in-task evidence, target
+  outage, or unconfirmed cleanup) > `final` (valid continuous truth and confirmed
+  completion). Individual cases and trace rows carry `provisional=true` when
+  applicable and trace rows carry `attribution` (`per_case` or `unavailable`) plus
+  `task_error`.
 - Token/turn metrics come from ARTEX's `llm_usage` ledger only after full response
   validation; if the ledger request fails or is malformed, the task DTO tokens are
   retained with `token_source=task_dto`, `ledger_status` describes the failure, and
@@ -195,11 +204,13 @@ Notes:
   containers), matching the dev/degraded mode requested for nightly runs.
 - The OTel Demo (`shop.eval.local`) is a reserved route; the default nightly scope
   is Juice Shop + the 19 current server-side keys matching the plan (with the `paybackTimeChallenge` note above), as in Phase 1/2 of the plan.
-- Juice Shop uses `restart: on-failure:5`: its image is distroless and an RCE/DoS
-  payload can terminate the Node process; restarting the same container preserves
-  the writable `data/juiceshop.sqlite` state. A hang/504 (process still alive) is
-  not fixed by Docker restart; the evaluator truth monitor records the outage and
-  marks scoring provisional/invalid if needed.
+- Juice Shop uses `restart: "no"` for scored runs. Even though SQLite materializes
+  at `data/juiceshop.sqlite`, Juice Shop startup runs `sequelize.sync({force:true})`
+  and `datacreator()`, so an automatic restart can reset challenge progress and
+  silently invalidate truth-delta scoring. Instead, the evaluator monitor detects
+  target outages, pauses the task early, preserves the last in-task snapshot, and
+  marks scoring `provisional` (or `invalid` if truth regressed/unavailable). Destructive
+  RCE/DoS challenges should be moved to a separately authorized disposable run.
 
 ## GitHub Actions
 
