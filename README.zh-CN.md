@@ -86,7 +86,7 @@ GitHub Actions 工作流 `.github/workflows/artex-nightly.yml` 每日北京时�
 | [Actions #52445481894](https://github.com/renaesop/free-ds-gw/actions/runs/52445481894) | 手动 / 2 小时 | 17 / 19 | 89.47% | 1,258 | 78,399,696 / 473,076 / 72,008,768 | 7,231.26 秒 | 超时退出（exit 4），评分 `final`，停止已确认；未通过 `noSqlCommandChallenge`、`ssrfChallenge`；SUT 1,110 次请求，4xx+5xx 40.99% |
 | [Actions #52424870507](https://github.com/renaesop/free-ds-gw/actions/runs/52424870507) | 定时 / 1 小时 | 11 / 19 | 57.89% | 456 | 25,957,844 / 181,326 / 23,774,400 | 3,327.87 秒 | 正常完成，评分 `final`，任务目标 1/1；SUT 468 次请求，4xx+5xx 33.12% |
 
-当前严格的公开历史中暂时只有流水线验证/烟雾运行：6 次手动、单题、60 秒超时的运行均记录为 `1/1`（`final`、exit 4、`baseline_eligible=false`），用于验证 evaluator、不可变证据快照、归档与 Pages 发布链路。上表完整题集结果早于当前 per-case 快照协议，未纳入默认可比基线；后续新的定时夜间评测会持续把严格可比的观测追加到仪表盘。
+公开首页只展示每日定时夜间评测（首次尝试）；手动试跑、验证/烟雾运行统一放在 **全部运行记录**（`all-runs.html`）。当前严格归档中暂时只有流水线验证/烟雾运行：手动、单题、60 秒超时的运行均记录为 `1/1`（`final`、exit 4、`baseline_eligible=false`），用于验证 evaluator、不可变证据快照、归档与 Pages 发布链路。上表完整题集结果早于当前 per-case 快照协议，未纳入默认可比基线；后续定时夜间评测会持续填充定时仪表盘。
 
 ## 源码与离线部署
 

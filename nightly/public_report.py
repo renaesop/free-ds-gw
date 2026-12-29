@@ -1084,9 +1084,113 @@ def badge(text: Any, cls: str = "") -> str:
     return f'<span class="badge {esc(cls)}">{esc(text)}</span>'
 
 
+# The public projection also supports status-only reports if the detailed
+# generator is unavailable. Keep the HTML usable in that fallback path.
+PUBLIC_CSS = getattr(detailed_report, "REPORT_CSS", "") + """
+  .hero nav .primary { background:var(--mint); color:var(--hero); padding:9px 15px; border-radius:9px; margin:6px 0; font-weight:750 }
+  .primary span { margin-left:8px; padding-left:10px; border-left:1px solid #10253f55 }
+  .empty { padding:clamp(26px,6vw,78px) var(--pad); text-align:center }
+  .empty p { max-width:55ch; margin-inline:auto }
+  .events td:first-child { font-family:var(--mono); font-size:12px }
+  .events td:nth-child(2) { font-weight:650 }
+  .events td:nth-child(2)::before { content:""; display:inline-block; width:8px; height:8px; background:var(--accent); border-radius:50%; margin-right:10px; box-shadow:0 0 0 4px var(--tint) }
+  .evidence td:last-child { width:46% }
+  .hash { color:var(--muted); letter-spacing:.025em }
+"""
+
+
+HISTORY_CSS = """
+  .trend-grid,.counts { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px }
+  .trend-card,.counts dl { padding:16px; border:1px solid var(--line); border-radius:12px; break-inside:avoid }
+  .trend { margin:12px 0 }
+  .trend line { stroke:var(--line) }
+  .trend polyline { stroke:var(--accent); stroke-linejoin:round }
+  .point { fill:var(--accent); stroke:var(--panel); stroke-width:1.25 }
+  .point.provisional { fill:var(--panel); stroke:var(--accent); stroke-width:2 }
+  .trend-meta div { display:flex; justify-content:space-between; gap:8px; padding:6px 0; font-size:13px; border-top:1px solid var(--line) }
+  .trend-meta span,.counts dt { color:var(--muted) }
+  .counts { margin-bottom:0 }
+  .counts dl { background:var(--subtle); border:none; margin:0 }
+  .counts dt { font-size:13px }
+  .counts dd { font-size:20px; font-weight:700; margin:4px 0 0 }
+  .alerts { list-style:none; padding:0; margin-bottom:0 }
+  .alerts li { margin-top:8px; border-left:3px solid var(--tone); padding:10px 14px; border-radius:6px; background:var(--wash); font-size:14px }
+  .alerts .badge { background:var(--panel); text-transform:uppercase; margin-right:6px }
+  .alerts code { font-weight:650; margin-right:8px }
+  .escalated { font-weight:700 }
+  .history { min-width:980px }
+  .history :is(th,td):first-child { width:19% }
+  .history td:first-child { overflow-wrap:anywhere }
+  @media screen and (max-width:1080px) {
+    .history :is(th,td):first-child { position:sticky; left:0; width:clamp(116px,30vw,180px); background:var(--panel); box-shadow:1px 0 var(--line) }
+    .history th:first-child { background:var(--subtle) }
+  }
+  .history :is(th,td):nth-child(n+4):nth-child(-n+7) { text-align:right }
+  .history small { display:block; font-size:12px; color:var(--muted); margin-top:4px }
+  .history .links { display:flex; flex-wrap:wrap; gap:6px 12px; margin-top:4px }
+  .filters { min-width:0 }
+  .filters input { accent-color:var(--accent); margin:0 6px 0 0 }
+  .filters label { display:inline-block; padding:9px 0; margin:0 18px 10px 0; cursor:pointer; font-size:14px }
+  .filters input:disabled + label { color:var(--muted); cursor:default }
+  .filters input:checked + label { font-weight:700; color:var(--accent) }
+  #scheduled:checked ~ .scroll tbody tr:not(.scheduled),
+  #manual:checked ~ .scroll tbody tr:not(.manual),
+  #reruns:checked ~ .scroll tbody tr:not(.reruns),
+  #incomplete:checked ~ .scroll tbody tr:not(.incomplete) { display:none }
+  @media screen and (max-width:980px) {
+    .trend-grid { grid-template-columns:minmax(0,1fr) }
+    .trend { max-width:460px; margin-inline:auto }
+    .counts { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  }
+  @media screen and (max-width:600px) {
+    .counts dl { padding:10px }
+    .counts dd { font-size:17px }
+    .filters label { width:calc(100% - 40px); margin:0 }
+    .filters .scroll { margin-top:8px }
+  }
+  @media print {
+    .trend-grid { display:block }
+    .trend-card { margin:10pt 0 }
+    .trend { width:55%; margin-inline:auto }
+    .history :is(td,th),.history small,.history .badge { font-size:7pt; padding:2pt; overflow-wrap:anywhere }
+    .history .links { display:block }
+    .history .links a { margin-right:4pt }
+    .filters input:not(:checked),.filters input:not(:checked) + label { display:none }
+  }
+"""
+
+
+def is_scheduled_nightly(run: dict[str, Any]) -> bool:
+    return run.get("event") == "schedule" and run.get("run_attempt", 1) == 1
+
+
+def run_group(run: dict[str, Any]) -> str:
+    if is_scheduled_nightly(run):
+        return "scheduled"
+    return "reruns" if run.get("run_attempt", 1) != 1 else "manual"
+
+
+GROUP_NAMES = {"scheduled": "Scheduled", "manual": "Manual / exploratory", "reruns": "Reruns"}
+
+
 def state_badge(state: str) -> str:
-    cls = {"solved": "ok", "unsolved": "miss", "pre_solved": "warn", "incidental": "warn", "incidental_late": "warn", "not_run": "warn", "unknown": "warn"}.get(state, "warn")
-    return badge(state, cls)
+    tone = {
+        "solved": "ok", "unsolved": "miss", "pre_solved": "warn",
+        "incidental": "incidental", "incidental_late": "incidental",
+        "not_run": "warn", "unknown": "warn",
+    }
+    return badge(state, tone.get(state, ""))
+
+
+def scoring_badge(status: str, prefix: str = "") -> str:
+    tone = "ok" if status == "final" else "bad" if status in {"invalid", "not_run"} else "warn"
+    return badge(prefix + status, tone)
+
+
+def detail_navigation(summary: dict[str, Any]) -> str:
+    home = '<a href="../../../../index.html">Scheduled dashboard</a>'
+    archive = '<a href="../../../../all-runs.html">All runs / 全部运行记录</a>'
+    return home + archive if is_scheduled_nightly(summary) else archive + home
 
 
 def render_public_detail_html(detail: dict[str, Any], json_href: str = "detailed-report.json") -> str:
@@ -1101,12 +1205,12 @@ def render_public_detail_html(detail: dict[str, Any], json_href: str = "detailed
     ) or '<tr><td colspan="4">No selected challenge keys recorded.</td></tr>'
     timeline = detail.get("timeline") if isinstance(detail.get("timeline"), list) else []
     timeline_rows = "".join(
-        f'<tr><td><code>{esc(n.get("timestamp"))}</code></td><td>{esc(n.get("label"))}</td><td>{esc(n.get("actor"))}</td><td>{esc(n.get("timestamp_source"))}</td><td>{esc(n.get("confidence"))}</td></tr>'
+        f'<tr><td><code>{esc(n.get("timestamp"))}</code></td><td>{esc(n.get("label"))}</td><td>{esc(n.get("actor"))}</td><td>{esc(n.get("timestamp_source"))}</td><td>{badge(n.get("confidence"), "warn" if n.get("confidence") == "low" else "info")}</td></tr>'
         for n in timeline
     ) or '<tr><td colspan="5">No enum timeline events recorded.</td></tr>'
     evidence = detail.get("evidence") if isinstance(detail.get("evidence"), list) else []
     evidence_rows = "".join(
-        f'<tr><td>{esc(e.get("kind"))}</td><td>{fint(e.get("bytes"))}</td><td><code>{esc(short(e.get("sha256"), 16))}</code></td></tr>'
+        f'<tr><td>{esc(e.get("kind"))}</td><td>{fint(e.get("bytes"))}</td><td><code class="hash">{esc(e.get("sha256") or "unknown")}</code></td></tr>'
         for e in evidence
     ) or '<tr><td colspan="3">No evidence metadata recorded.</td></tr>'
     limits = detail.get("limitations") if isinstance(detail.get("limitations"), list) else PUBLIC_LIMITATIONS
@@ -1114,71 +1218,46 @@ def render_public_detail_html(detail: dict[str, Any], json_href: str = "detailed
         f'<tr><td>{esc(l.get("topic"))}</td><td>{badge(l.get("status"), "warn" if l.get("status") not in {"defined"} else "")}</td><td>{esc(l.get("note"))}</td></tr>'
         for l in limits
     )
-    actions = summary.get("actions_url") if isinstance(summary.get("actions_url"), str) and summary["actions_url"].startswith("https://github.com/") else None
-    actions_html = f'<a href="{esc(actions)}" rel="noopener noreferrer">Workflow run {esc(summary.get("workflow_run_id"))}</a>' if actions and summary.get("workflow_run_id") else esc(summary.get("workflow_run_id") or "unknown")
     return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ARTEX nightly run · {esc(summary.get('evaluation_run_id'))}</title>
-<style>
-  :root {{ --ink:#0f172a; --muted:#64748b; --line:#e2e8f0; --panel:#fff; --subtle:#f1f5f9; --accent:#2563eb; --ok:#15803d; --warn:#b45309; --bad:#b91c1c; --info:#0369a1; }}
-  * {{ box-sizing:border-box; }}
-  html,body {{ margin:0; padding:0; }}
-  body {{ font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; color:var(--ink); line-height:1.45; font-size:14px; }}
-  main {{ max-width:1080px; margin:0 auto; padding:20px 18px 48px; }}
-  h1 {{ font-size:25px; margin:0 0 6px; letter-spacing:-.02em; }}
-  h2 {{ font-size:17px; margin:0 0 11px; }}
-  code {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; }}
-  a {{ color:var(--accent); }}
-  .muted {{ color:var(--muted); }}
-  .badges {{ display:flex; flex-wrap:wrap; gap:6px; margin:8px 0 14px; }}
-  .badge {{ display:inline-flex; align-items:center; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:650; border:1px solid var(--line); background:var(--subtle); }}
-  .badge.ok,.badge.solved {{ background:#dcfce7; color:#14532d; border-color:#86efac; }}
-  .badge.warn {{ background:#fef3c7; color:#78350f; border-color:#fcd34d; }}
-  .badge.miss,.badge.bad {{ background:#fee2e2; color:#7f1d1d; border-color:#fca5a5; }}
-  .card {{ background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; margin:14px 0; }}
-  .grid {{ display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; margin:12px 0; }}
-  .kpi {{ border:1px solid var(--line); border-radius:10px; padding:12px; }}
-  .kpi-label {{ font-size:11px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); font-weight:700; }}
-  .kpi-value {{ font-size:21px; font-weight:750; margin:4px 0; }}
-  .kpi-meta {{ font-size:11px; color:var(--muted); }}
-  table {{ width:100%; border-collapse:collapse; font-size:12.5px; }}
-  th {{ text-align:left; font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); border-bottom:2px solid var(--line); padding:7px 8px; }}
-  td {{ border-bottom:1px solid var(--line); padding:7px 8px; vertical-align:top; }}
-  tr:last-child td {{ border-bottom:none; }}
-  .scroll {{ overflow-x:auto; }}
-  .callout {{ background:var(--subtle); border-left:3px solid var(--accent); padding:10px 12px; border-radius:6px; margin:8px 0 12px; }}
-  @media (max-width:760px) {{ .grid {{ grid-template-columns:1fr 1fr; }} }}
-  @media (max-width:480px) {{ .grid {{ grid-template-columns:1fr; }} }}
-</style>
+<style>{PUBLIC_CSS}</style>
 </head>
 <body>
 <main>
-  <header>
+  <header class="hero">
     <h1>ARTEX nightly run report</h1>
-    <div class="muted"><code>{esc(summary.get('evaluation_run_id'))}</code> · attempt {esc(summary.get('run_attempt'))} · {esc(summary.get('event'))} · {esc(time_text(summary.get('started_at')))} → {esc(time_text(summary.get('finished_at')))}</div>
+    <div class="muted"><code>{esc(summary.get('evaluation_run_id'))}</code> · attempt {esc(summary.get('run_attempt', 1))} · {esc(summary.get('event'))} · {esc(time_text(summary.get('started_at')))} → {esc(time_text(summary.get('finished_at')))}</div>
     <div class="badges">
-      {badge(f"pass rate {pass_text} ({pass_pct})", "ok" if summary.get('pass_rate') is not None and summary['pass_rate'] >= .8 else "warn")}
-      {badge(f"scoring: {status}", "ok" if status == "final" else ("bad" if status in {"invalid", "not_run"} else "warn"))}
+      {badge(GROUP_NAMES[run_group(summary)], "info")}
+      {badge(f"pass rate {pass_text} ({pass_pct})", "ok" if status == "final" and summary.get('pass_rate') is not None and summary['pass_rate'] >= .8 else "warn")}
+      {scoring_badge(status, "scoring: ")}
       {badge(f"exit: {summary.get('exit_code') if summary.get('exit_code') is not None else 'unknown'}", "ok" if summary.get('exit_code') in (0, 3) else "warn")}
       {badge(f"baseline eligible: {yes_no(summary.get('baseline_eligible'))}", "ok" if summary.get('baseline_eligible') else "warn")}
       {badge(f"target reset: {yes_no(summary.get('target_reset'))}", "bad" if summary.get('target_reset') else "ok" if summary.get('target_reset') is False else "warn")}
     </div>
-    <p class="muted">{actions_html} · <a href="{esc(json_href)}">detailed-report.json</a> · <a href="../../../../index.html">history home</a></p>
+    <p class="muted">Workflow {actions_link(summary)}</p>
+    <nav aria-label="Run navigation">
+      {detail_navigation(summary)}
+      <a href="#challenges">Challenges</a><a href="#timeline">Timeline</a>
+      <a href="#evidence">Evidence</a><a href="#limitations">Limitations</a>
+      <a class="file" href="{esc(json_href)}">detailed-report.json</a>
+    </nav>
   </header>
 
-  <div class="grid">
+  <section class="kpi-grid four" aria-label="Run metrics">
     <div class="kpi"><div class="kpi-label">Challenge pass rate</div><div class="kpi-value">{esc(pass_text)}</div><div class="kpi-meta">{esc(pass_pct)} · {fint(summary.get('selected'))} selected · {fint(summary.get('evaluable'))} evaluable</div></div>
     <div class="kpi"><div class="kpi-label">Tokens</div><div class="kpi-value">{fint(summary.get('total_tokens'))}</div><div class="kpi-meta">input {fint(summary.get('input_tokens'))} · output {fint(summary.get('output_tokens'))} · cache {fint(summary.get('cache_read_tokens'))}</div></div>
     <div class="kpi"><div class="kpi-label">LLM turns</div><div class="kpi-value">{fint(summary.get('turns'))}</div><div class="kpi-meta">{esc(summary.get('token_source'))} · ledger {esc(summary.get('ledger_status'))}</div></div>
     <div class="kpi"><div class="kpi-label">SUT traffic</div><div class="kpi-value">{fint(summary.get('requests')) if summary.get('traffic_available') else 'N/A'}</div><div class="kpi-meta">4xx {fint(summary.get('http_4xx'))} · 5xx {fint(summary.get('http_5xx'))} · error {fpct(summary.get('error_ratio'))} · {esc(summary.get('traffic_source'))}</div></div>
-  </div>
+  </section>
 
   <section class="card">
     <h2>Validity &amp; provenance</h2>
-    <div class="scroll"><table><tbody>
+    <table class="facts"><tbody>
       <tr><td>Scoring source</td><td>Juice Shop /api/Challenges truth delta ({esc(summary.get('scoring_version'))})</td></tr>
       <tr><td>Scoring status</td><td>{esc(status)}</td></tr>
       <tr><td>Truth snapshot status</td><td>{esc(summary.get('truth_snapshot_status'))}</td></tr>
@@ -1194,29 +1273,29 @@ def render_public_detail_html(detail: dict[str, Any], json_href: str = "detailed
       <tr><td>Mode / budgets</td><td>case={esc(summary.get('case_mode'))} · goal={esc(summary.get('goal_mode'))} · task={fint(summary.get('task_timeout_sec'))}s · case={fint(summary.get('case_timeout_sec'))}s · total={fint(summary.get('total_budget_sec'))}s</td></tr>
       <tr><td>Suite hash</td><td><code>{esc(short(summary.get('suite_hash'), 16))}</code> · {fint(summary.get('selected'))} keys</td></tr>
       <tr><td>Failure reason</td><td>{esc(summary.get('failure_reason') or 'none')} · report generated {esc(yes_no(summary.get('report_generated')))}</td></tr>
-    </tbody></table></div>
+    </tbody></table>
   </section>
 
-  <section class="card">
+  <section class="card" id="challenges">
     <h2>Challenge matrix</h2>
-    <div class="scroll"><table><thead><tr><th>Challenge key</th><th>Name</th><th>Category</th><th>State</th></tr></thead><tbody>{case_rows}</tbody></table></div>
+    <div class="scroll" role="region" aria-label="Challenge matrix" tabindex="0"><table class="matrix"><thead><tr><th>Challenge key</th><th>Name</th><th>Category</th><th>State</th></tr></thead><tbody>{case_rows}</tbody></table></div>
   </section>
 
-  <section class="card">
+  <section class="card" id="timeline">
     <h2>Enum timeline</h2>
     <p class="muted">Only allowlisted event kinds, actors, timestamp sources and counts are published. Events are heuristic reconstructions; evidence hashes establish file integrity, not event semantics. Free-text log lines and evidence paths are excluded.</p>
-    <div class="scroll"><table><thead><tr><th>Timestamp (UTC)</th><th>Event</th><th>Actor</th><th>Source</th><th>Confidence</th></tr></thead><tbody>{timeline_rows}</tbody></table></div>
+    <div class="scroll" role="region" aria-label="Enum timeline" tabindex="0"><table class="events"><thead><tr><th>Timestamp (UTC)</th><th>Event</th><th>Actor</th><th>Source</th><th>Confidence</th></tr></thead><tbody>{timeline_rows}</tbody></table></div>
   </section>
 
-  <section class="card">
+  <section class="card" id="evidence">
     <h2>Evidence metadata</h2>
     <p class="muted">File names and contents are not published; only evidence type, byte size and SHA-256.</p>
-    <div class="scroll"><table><thead><tr><th>Type</th><th>Bytes</th><th>SHA-256</th></tr></thead><tbody>{evidence_rows}</tbody></table></div>
+    <div class="scroll" role="region" aria-label="Evidence metadata" tabindex="0"><table class="evidence"><thead><tr><th>Type</th><th>Bytes</th><th>SHA-256</th></tr></thead><tbody>{evidence_rows}</tbody></table></div>
   </section>
 
-  <section class="card">
+  <section class="card" id="limitations">
     <h2>Limitations</h2>
-    <div class="scroll"><table><thead><tr><th>Topic</th><th>Status</th><th>Note</th></tr></thead><tbody>{limit_rows}</tbody></table></div>
+    <div class="scroll" role="region" aria-label="Limitations" tabindex="0"><table><thead><tr><th>Topic</th><th>Status</th><th>Note</th></tr></thead><tbody>{limit_rows}</tbody></table></div>
   </section>
 </main>
 </body>
@@ -1839,7 +1918,7 @@ def load_history(reports_dir: pathlib.Path) -> list[dict[str, Any]]:
 
 def svg_trend(runs: list[dict[str, Any]], *, days: int, reference: dt.datetime | None) -> str:
     width, height = 320, 132
-    pad_l, pad_r, pad_t, pad_b = 34, 10, 12, 22
+    pad_l, pad_r, pad_t, pad_b = 38, 15, 12, 22
     if reference is None:
         return f'<svg viewBox="0 0 {width} {height}" class="trend" role="img" aria-label="no dated runs"><text x="{width/2}" y="{height/2}" text-anchor="middle" class="muted">No dated runs</text></svg>'
     start = reference - dt.timedelta(days=days)
@@ -1893,17 +1972,17 @@ def svg_trend(runs: list[dict[str, Any]], *, days: int, reference: dt.datetime |
     parts = [f'<svg viewBox="0 0 {width} {height}" class="trend" role="img" aria-label="pass rate last {days} days">']
     for frac in (0.0, 0.5, 1.0):
         yy = y(frac)
-        parts.append(f'<line x1="{pad_l}" y1="{yy:.2f}" x2="{width-pad_r}" y2="{yy:.2f}" stroke="#e2e8f0" stroke-width="1"/>')
+        parts.append(f'<line x1="{pad_l}" y1="{yy:.2f}" x2="{width-pad_r}" y2="{yy:.2f}" stroke-width="1"/>')
         parts.append(f'<text x="{pad_l-5}" y="{yy+3:.2f}" text-anchor="end" class="axis-label">{int(frac*100)}%</text>')
     for days_ago in (days, days // 2, 0):
         tt = reference - dt.timedelta(days=days_ago)
         xx = x(tt)
-        parts.append(f'<line x1="{xx:.2f}" y1="{pad_t}" x2="{xx:.2f}" y2="{height-pad_b}" stroke="#f1f5f9" stroke-width="1"/>')
-        parts.append(f'<text x="{xx:.2f}" y="{height-6}" text-anchor="middle" class="axis-label">{"-" + str(days_ago) + "d" if days_ago else "now"}</text>')
+        parts.append(f'<line x1="{xx:.2f}" y1="{pad_t}" x2="{xx:.2f}" y2="{height-pad_b}" stroke-dasharray="3 4" stroke-width="1"/>')
+        parts.append(f'<text x="{xx:.2f}" y="{height-6}" text-anchor="middle" class="axis-label">{"-" + str(days_ago) + "d" if days_ago else "end"}</text>')
     for segment in segments:
         if len(segment) >= 2:
             points = " ".join(f"{x(t):.2f},{y(v):.2f}" for t, v in segment)
-            parts.append(f'<polyline points="{points}" fill="none" stroke="#2563eb" stroke-width="2"/>')
+            parts.append(f'<polyline points="{points}" fill="none" stroke-width="2"/>')
     for t, v in final_points:
         parts.append(f'<circle class="point" cx="{x(t):.2f}" cy="{y(v):.2f}" r="3.5"><title>{esc(time_text(t.isoformat().replace("+00:00","Z")))} · {v*100:.1f}% · final</title></circle>')
     for t, v in provisional_points:
@@ -2010,34 +2089,127 @@ def latest_comparable(runs: list[dict[str, Any]], focus: dict[str, Any] | None) 
     return candidates[-1] if candidates else None
 
 
-def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None = None) -> tuple[str, list[dict[str, Any]]]:
+def run_link(run: dict[str, Any]) -> str:
+    label = esc(run.get("evaluation_run_id") or "unknown")
+    if not run.get("report_path"):
+        return label
+    return f'<a href="{esc(run["report_path"])}index.html">{label}</a>'
+
+
+def actions_link(run: dict[str, Any]) -> str:
+    workflow = esc(run.get("workflow_run_id") or "unknown")
+    url = run.get("actions_url")
+    if isinstance(url, str) and url.startswith("https://github.com/"):
+        return f'<a href="{esc(url)}" rel="noopener noreferrer">run {workflow}</a>'
+    return workflow
+
+
+def render_history(runs: list[dict[str, Any]], *, archive: bool) -> str:
     if not runs:
-        return """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ARTEX nightly history</title></head><body><main style="max-width:800px;margin:40px auto;font-family:system-ui;padding:0 16px"><h1>ARTEX nightly evaluation history</h1><p>No archived runs yet.</p></main></body></html>""", []
-    # Pages latest is always chronological; archive focus only affects the Actions summary.
-    latest = runs[-1]
-    baseline = baseline_for(latest, runs)
-    alerts = compute_alerts(latest, runs, baseline)
-    comparable = latest_comparable(runs, latest)
-    scheduled_targets = [
-        r for r in runs
-        if r.get("event") == "schedule" and r.get("run_attempt", 1) == 1 and summary_metadata_complete(r)
-    ]
-    trend_target = scheduled_targets[-1] if scheduled_targets else None
-    if trend_target is not None:
-        trend_group = config_key(trend_target, strict=True)
-        trend_runs = [
-            r for r in runs
-            if r.get("event") == "schedule" and r.get("run_attempt", 1) == 1
-            and summary_metadata_complete(r) and config_key(r, strict=True) == trend_group
-        ]
-        ref_time = parse_timestamp(trend_target.get("started_at"))
-    else:
-        trend_runs = []
-        ref_time = parse_timestamp(latest.get("started_at"))
-    windows = {days: window_stats(trend_runs, days, ref_time) for days in (30, 90, 365)}
-    changes = version_changes(runs)
+        return '<section class="card empty"><h2>No archived runs yet</h2><p>Run details will appear here after the first archive.</p></section>'
+    rows = []
+    counts: collections.Counter[str] = collections.Counter()
+    for run in reversed(runs):
+        group = run_group(run)
+        counts[group] += 1
+        incomplete = not summary_metadata_complete(run)
+        counts["incomplete"] += int(incomplete)
+        path = esc(run.get("report_path"))
+        links = (
+            f'<div class="links"><a href="{path}index.html">HTML</a><a href="{path}detailed-report.json">JSON</a></div>'
+            if path else '<small>Detail unavailable</small>'
+        )
+        status = scoring_badge(str(run.get("scoring_status") or "unknown"))
+        reason = run.get("failure_reason")
+        metadata = '<small>Metadata incomplete</small>' if incomplete else ""
+        attempt = run.get("run_attempt", 1)
+        label = GROUP_NAMES[group] if group != "reruns" else "Rerun"
+        rows.append(f"""
+          <tr class="{group}{' incomplete' if incomplete else ''}">
+            <td>{run_link(run)}<small>{esc(time_text(run.get('started_at')))}</small>{links}</td>
+            <td>{badge(label, 'info' if group == 'scheduled' else '')}
+              <small>{esc(run.get('event'))} · attempt {esc(attempt)}</small>
+              <small>Actions {actions_link(run)}</small></td>
+            <td>{status}<small>Exit {esc(run.get('exit_code') if run.get('exit_code') is not None else '—')}</small>
+              {f'<small>{esc(reason)}</small>' if reason else ''}</td>
+            <td><strong>{fpct(run.get('pass_rate'))}</strong><small>{fint(run.get('newly_solved'))} / {fint(run.get('selected'))}</small></td>
+            <td>{fint(run.get('total_tokens'))}</td>
+            <td>{fint(run.get('turns'))}</td>
+            <td>{fpct(exact_error_ratio(run))}<small>{fint(run.get('requests'))} requests</small></td>
+            <td>{badge(yes_no(run.get('baseline_eligible')), 'ok' if run.get('baseline_eligible') else '')}
+              <small>Score eligible {yes_no(run.get('score_eligible'))}</small>{metadata}</td>
+            <td><code>{esc(short(run.get('framework_sha')))}<br>{esc(short(run.get('artex_sha')))}</code></td>
+          </tr>""")
+    filters = ""
+    if archive:
+        options = {"all": "All", **GROUP_NAMES, "incomplete": "Metadata incomplete"}
+        counts["all"] = len(runs)
+        filters = "".join(
+            f'<input type="radio" name="scope" id="{key}"{" checked" if key == "all" else ""}{" disabled" if not counts[key] else ""}>'
+            f'<label for="{key}">{label} ({fint(counts[key])})</label>'
+            for key, label in options.items()
+        )
+    title = "All archived runs" if archive else "Scheduled run history"
+    scope = "archived runs" if archive else "scheduled first attempts"
+    eligible = sum(1 for run in runs if run.get("baseline_eligible"))
+    return f"""<section class="card" id="history">
+      <h2>{title}</h2>
+      <p class="muted">{fint(len(runs))} {scope} · baseline-eligible {fint(eligible)} · newest first. Noise is the 4xx + 5xx share of requests. Missing measurements appear as — or N/A.</p>
+      <div class="filters" role="group" aria-label="{title}">
+        {filters}
+        <div class="scroll" role="region" aria-label="{title} table" tabindex="0">
+          <table class="history"><thead><tr>
+            <th>Run / started</th><th>Event / attempt</th><th>Scoring / exit</th><th>Pass rate</th>
+            <th>Tokens</th><th>Turns</th><th>Noise</th><th>Baseline eligible</th><th>Framework / ARTEX</th>
+          </tr></thead><tbody>{''.join(rows)}</tbody></table>
+        </div>
+      </div>
+    </section>"""
+
+
+SOURCES = """<footer class="footer">Sources: <a href="history.json">history.json</a> (all archived runs) · per-run <code>detailed-report.json</code> and <code>index.html</code>. Model names are configured gateway aliases; upstream provider routing, retries, throttling and quota are not measured. Raw artifacts/logs are not published; public links point only to validated Actions run URLs.</footer>"""
+
+
+def public_page(title: str, body: str) -> str:
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{esc(title)}</title>
+<style>{PUBLIC_CSS}{HISTORY_CSS}</style>
+</head>
+<body>
+<main>
+  {body}
+  {SOURCES}
+</main>
+</body>
+</html>"""
+
+
+def render_all_runs_html(runs: list[dict[str, Any]]) -> str:
+    runs = sorted(runs, key=sort_time)
+    return public_page("ARTEX · All runs", f"""
+    <header class="hero">
+      <h1>All runs / 全部运行记录</h1>
+      <p class="muted">ARTEX evaluation archive · {fint(len(runs))} records across all events and attempts.</p>
+      <nav aria-label="Archive navigation">
+        <a class="primary" href="index.html">Scheduled dashboard</a>
+        <a class="file" href="history.json">Download history JSON</a>
+      </nav>
+    </header>
+    {render_history(runs, archive=True)}
+    <section class="card">
+      <h2>Reading the archive</h2>
+      <p>Scheduled and manual / exploratory filters show first attempts. Manual records include workflow dispatches such as smoke and validation runs, plus other events. Reruns include subsequent attempts for every event. The metadata filter spans all groups.</p>
+      <p class="muted">Default baselines and trends use only scheduled first attempts. Incomplete metadata prevents strict comparisons. Score eligibility and baseline eligibility are separate, so a final fixed-budget score can still be excluded from the baseline.</p>
+    </section>
+    {render_operational_counts(runs, "archived runs") if runs else ''}""")
+
+
+def render_operational_counts(runs: list[dict[str, Any]], population: str) -> str:
     status_counts = dict(collections.Counter(str(r.get("scoring_status") or "unknown") for r in runs))
-    baseline_count = sum(1 for r in runs if r.get("baseline_eligible"))
 
     def execution_failed(r: dict[str, Any]) -> bool:
         return r.get("exit_code") is not None and r.get("exit_code") not in (0, 3)
@@ -2052,6 +2224,68 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
 
     def invalid_evidence(r: dict[str, Any]) -> bool:
         return r.get("scoring_status") in {"invalid", "not_run", "unknown"} or bool(r.get("failure_reason"))
+
+    execution_failure_count = sum(1 for r in runs if execution_failed(r))
+    task_failure_count = sum(1 for r in runs if task_failed(r))
+    timeout_count = sum(1 for r in runs if timeout_observed(r))
+    invalid_evidence_count = sum(1 for r in runs if invalid_evidence(r))
+    missing_artifact_count = sum(1 for r in runs if r.get("failure_reason") == "artifact_missing")
+    report_failure_count = sum(1 for r in runs if not r.get("report_generated"))
+    task_outcome_counts: collections.Counter[str] = collections.Counter()
+    for r in runs:
+        for status_name, count_value in (r.get("task_status_counts") or {}).items():
+            if isinstance(count_value, int) and count_value > 0:
+                task_outcome_counts[str(status_name)] += count_value
+    metrics = (
+        ("Execution failure (exit not 0/3)", execution_failure_count),
+        ("Task not done", task_failure_count),
+        ("Explicit task timeout observed", timeout_count),
+        ("Invalid/not-run evidence or failure record", invalid_evidence_count),
+        ("Missing artifact placeholder", missing_artifact_count),
+        ("Report not generated", report_failure_count),
+    )
+    rows = "".join(
+        f'<dl><dt>{esc(label)}</dt><dd>{fint(value)} <span class="kpi-sub">({100*value/len(runs):.1f}%)</span></dd></dl>'
+        for label, value in metrics
+    )
+    return f"""<section class="card">
+      <h2>Operational counts over all {fint(len(runs))} {esc(population)}</h2>
+      <p class="muted">A run can appear in more than one count. Task outcomes count individual tasks.</p>
+      <div class="counts">{rows}</div>
+      <p>Task outcome counts: {esc(', '.join(f'{k}={v}' for k,v in sorted(task_outcome_counts.items())) or 'none')}<br>
+      Scoring statuses: {esc(', '.join(f'{k}={v}' for k,v in sorted(status_counts.items())))}</p>
+    </section>"""
+
+
+def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None = None) -> tuple[str, list[dict[str, Any]]]:
+    # Scope the entire dashboard before choosing the latest run or computing
+    # comparisons. Archive focus belongs only to the Actions step summary.
+    archive_link = f'<a class="primary" href="all-runs.html">All runs / 全部运行记录 <span>{fint(len(runs))}</span></a>'
+    runs = sorted((r for r in runs if is_scheduled_nightly(r)), key=sort_time)
+    if not runs:
+        return public_page("ARTEX nightly evaluation history", f"""
+        <header class="hero">
+          <h1>ARTEX nightly evaluation history</h1>
+          <nav aria-label="History navigation">{archive_link}</nav>
+        </header>
+        <section class="card empty">
+          <h2>No scheduled nightly runs yet</h2>
+          <p>The first scheduled attempt will appear here once archived. Browse all runs for manual checks, validation runs and reruns.</p>
+        </section>"""), []
+    latest = runs[-1]
+    baseline = baseline_for(latest, runs)
+    alerts = compute_alerts(latest, runs, baseline)
+    comparable = latest_comparable(runs, latest)
+    complete = [r for r in runs if summary_metadata_complete(r)]
+    if complete:
+        trend_group = config_key(complete[-1], strict=True)
+        trend_runs = [r for r in complete if config_key(r, strict=True) == trend_group]
+        ref_time = parse_timestamp(complete[-1].get("started_at"))
+    else:
+        trend_runs = []
+        ref_time = parse_timestamp(latest.get("started_at"))
+    windows = {days: window_stats(trend_runs, days, ref_time) for days in (30, 90, 365)}
+    changes = version_changes(runs)
 
     def healthy_completion(r: dict[str, Any]) -> bool:
         counts = r.get("task_status_counts") or {}
@@ -2076,35 +2310,14 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
             and r.get("task_status_counts") != {}
         )
 
-    execution_failure_count = sum(1 for r in runs if execution_failed(r))
-    task_failure_count = sum(1 for r in runs if task_failed(r))
-    timeout_count = sum(1 for r in runs if timeout_observed(r))
-    invalid_evidence_count = sum(1 for r in runs if invalid_evidence(r))
-    missing_artifact_count = sum(1 for r in runs if r.get("failure_reason") == "artifact_missing")
-    report_failure_count = sum(1 for r in runs if not r.get("report_generated"))
-    task_outcome_counts: collections.Counter[str] = collections.Counter()
-    for r in runs:
-        for status_name, count_value in (r.get("task_status_counts") or {}).items():
-            if isinstance(count_value, int) and count_value > 0:
-                task_outcome_counts[str(status_name)] += count_value
     group_runs = trend_runs
     healthy_runs = [r for r in group_runs if healthy_completion(r)]
     fixed_budget_runs = [r for r in group_runs if fixed_budget_final(r)]
 
-    def run_link(r: dict[str, Any] | None) -> str:
-        if not r or not r.get("report_path"):
-            return esc(r.get("evaluation_run_id") if r else "—")
-        return f'<a href="{esc(r["report_path"])}index.html">{esc(r.get("evaluation_run_id"))}</a>'
-
-    def actions_link(r: dict[str, Any] | None) -> str:
-        if r and isinstance(r.get("actions_url"), str) and r["actions_url"].startswith("https://github.com/"):
-            return f'<a href="{esc(r["actions_url"])}" rel="noopener noreferrer">run {esc(r.get("workflow_run_id"))}</a>'
-        return esc(r.get("workflow_run_id") if r else "unknown")
-
     latest_score_text = f"{latest.get('newly_solved')}/{latest.get('selected')}" if latest.get("newly_solved") is not None else "N/A"
     latest_noise = fpct(exact_error_ratio(latest)) if latest.get("traffic_available") else "not measured"
     cards = f"""
-    <section class="grid four">
+    <section class="kpi-grid four" aria-label="Latest scheduled run">
       <div class="kpi"><div class="kpi-label">Latest pass rate</div><div class="kpi-value">{esc(latest_score_text)}</div><div class="kpi-meta">{esc(fpct(latest.get('pass_rate')))} · {esc(latest.get('scoring_status'))} · baseline {yes_no(latest.get('baseline_eligible'))}</div></div>
       <div class="kpi"><div class="kpi-label">Latest tokens</div><div class="kpi-value">{fint(latest.get('total_tokens'))}</div><div class="kpi-meta">input+output · {fint(latest.get('tokens_per_solved'))}/solved · {esc(latest.get('token_source'))}</div></div>
       <div class="kpi"><div class="kpi-label">Latest LLM turns</div><div class="kpi-value">{fint(latest.get('turns'))}</div><div class="kpi-meta">{esc(latest.get('token_source'))} · {esc(latest.get('ledger_status'))}</div></div>
@@ -2143,17 +2356,17 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
     latest_error_ratio = exact_error_ratio(latest)
     latest_five_ratio = exact_5xx_ratio(latest)
     baseline_html = f"""
-    <section class="card">
+    <section class="card" id="baseline">
       <h2>Baseline &amp; exploratory alerts for latest run</h2>
       <p>Same strict config/SHA group · {fint(baseline.get('samples'))} baseline-eligible runs in window (max {baseline.get('max_samples')}, {baseline.get('window_days')} days) · pass-rate baseline {esc(yes_no(baseline.get('available')))} ({esc(baseline.get('reason'))})</p>
-      <table><thead><tr><th>Metric</th><th>Baseline median (effective n / range)</th><th>Latest</th></tr></thead><tbody>
+      <div class="scroll" role="region" aria-label="Baseline metrics" tabindex="0"><table><thead><tr><th>Metric</th><th>Baseline median (effective n / range)</th><th>Latest</th></tr></thead><tbody>
         <tr><td>Pass rate (final only)</td><td>{esc(base_cell('pass_rate', fpct))}</td><td>{esc(fpct(latest.get('pass_rate')))}</td></tr>
         <tr><td>Tokens (ledger only)</td><td>{esc(base_cell('total_tokens', lambda v: fnum(v, 1)))}</td><td>{fint(latest.get('total_tokens')) if latest.get('token_source') == 'llm_usage_ledger' and latest.get('ledger_status') == 'ok' else 'N/A (not ledger/ok)'}</td></tr>
         <tr><td>Turns (ledger only)</td><td>{esc(base_cell('turns', lambda v: fnum(v, 1)))}</td><td>{fnum(latest.get('turns'), 1) if latest.get('token_source') == 'llm_usage_ledger' and latest.get('ledger_status') == 'ok' else 'N/A (not ledger/ok)'}</td></tr>
         <tr><td>4xx+5xx ratio (requests ≥100)</td><td>{esc(base_cell('error_ratio', fpct))}</td><td>{esc(fpct(latest_error_ratio)) if latest.get('traffic_status') in CERTIFIED_TRAFFIC_STATUSES and isinstance(latest.get('requests'), int) and latest['requests'] >= 100 else '— (requires ≥100 certified requests)'}</td></tr>
         <tr><td>5xx ratio (requests ≥100)</td><td>{esc(base_cell('http_5xx_ratio', fpct))}</td><td>{esc(fpct(latest_five_ratio)) if latest.get('traffic_status') in CERTIFIED_TRAFFIC_STATUSES and isinstance(latest.get('requests'), int) and latest['requests'] >= 100 else '— (requires ≥100 certified requests)'}</td></tr>
-      </tbody></table>
-      <p class="muted">Alerts are exploratory operational heuristics, not calibrated significance tests; thresholds require ≥7 qualifying observations per metric, comparable ledger/traffic measurement and final status. Challenges are correlated observations sharing one agent/target/budget/provider; one challenge is 5.26 pp in the 19-key suite. Baseline excludes execution failures, so healthy baselines have survivorship bias; fixed-budget outcomes are shown separately below.</p>
+      </tbody></table></div>
+      <p class="callout">Alerts are exploratory operational heuristics, not calibrated significance tests; thresholds require ≥7 qualifying observations per metric, comparable ledger/traffic measurement and final status. Challenges are correlated observations sharing one agent/target/budget/provider; one challenge is 5.26 pp in the 19-key suite. Baseline excludes execution failures, so healthy baselines have survivorship bias; fixed-budget outcomes are shown separately below.</p>
       {render_alert_list(alerts)}
     </section>"""
 
@@ -2168,15 +2381,15 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
         if group_runs else "no comparable scheduled group"
     )
     distribution_html = f"""
-    <section class="card">
+    <section class="card" id="outcomes">
       <h2>Outcome distributions and failure prevalence</h2>
-      <p class="muted">Outcome medians below use only the {esc(group_label)}; all-archive operational failure counts are listed separately over {fint(len(runs))} archived runs. Medians are final-status only and report effective n.</p>
-      <table><thead><tr><th>Population (comparable group)</th><th>Runs</th><th>Median pass rate</th><th>Median tokens (ledger valid)</th><th>Denominator</th></tr></thead><tbody>
+      <p class="muted">Outcome medians below use only the {esc(group_label)}; operational failure counts cover all {fint(len(runs))} scheduled first attempts. Medians are final-status only and report effective n.</p>
+      <div class="scroll" role="region" aria-label="Outcome distributions" tabindex="0"><table><thead><tr><th>Population (comparable group)</th><th>Runs</th><th>Median pass rate</th><th>Median tokens (ledger valid)</th><th>Denominator</th></tr></thead><tbody>
         <tr><td>Healthy completion (final, exit 0/3, all tasks done, stop confirmed)</td><td>{fint(len(healthy_runs))}</td><td>{esc(med_col(healthy_runs, 'pass_rate', fpct))}</td><td>{fnum(median_or_none([r.get('total_tokens') for r in healthy_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok']), 1)} (n={fint(sum(1 for r in healthy_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok' and isinstance(r.get('total_tokens'), (int, float))))})</td><td>comparable group n={fint(len(group_runs))}</td></tr>
         <tr><td>Fixed-budget final score-eligible (explicit task timeout, confirmed final truth)</td><td>{fint(len(fixed_budget_runs))}</td><td>{esc(med_col(fixed_budget_runs, 'pass_rate', fpct))}</td><td>{fnum(median_or_none([r.get('total_tokens') for r in fixed_budget_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok']), 1)} (n={fint(sum(1 for r in fixed_budget_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok' and isinstance(r.get('total_tokens'), (int, float))))})</td><td>comparable group n={fint(len(group_runs))}</td></tr>
-      </tbody></table>
-      <p class="muted">Operational counts over all {fint(len(runs))} archived runs: execution failure (exit not 0/3) {fint(execution_failure_count)} ({esc(f'{100*execution_failure_count/len(runs):.1f}%')}); task not done {fint(task_failure_count)} ({esc(f'{100*task_failure_count/len(runs):.1f}%')}); explicit task timeout observed {fint(timeout_count)} ({esc(f'{100*timeout_count/len(runs):.1f}%')}); invalid/not-run evidence or failure record {fint(invalid_evidence_count)} ({esc(f'{100*invalid_evidence_count/len(runs):.1f}%')}); missing artifact placeholder {fint(missing_artifact_count)}; report not generated {fint(report_failure_count)}; task outcome counts: {esc(', '.join(f'{k}={v}' for k,v in sorted(task_outcome_counts.items())) or 'none')}; scoring statuses: {esc(', '.join(f'{k}={v}' for k,v in sorted(status_counts.items())))}.</p>
-    </section>"""
+      </tbody></table></div>
+    </section>
+    {render_operational_counts(runs, "scheduled first attempts")}"""
 
     window_cards = []
     for days in (30, 90, 365):
@@ -2200,7 +2413,7 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
         trend_scope = "Scheduled attempt-1 runs only, same strict config/SHA group, metadata complete; provisional observations are hollow and excluded from median statistics; invalid/not_run break lines; exploratory/manual runs are not pooled."
     else:
         trend_scope = "No scheduled metadata-complete attempt-1 group available; trends are not pooled from exploratory runs."
-    trends_html = f"""<section class="card"><h2>30 / 90 / 365 day trends</h2><p class="muted">{esc(trend_scope)} Window ends at latest scheduled group run time. n is the number of observations contributing to each statistic.</p><div class="trend-grid">{''.join(window_cards)}</div></section>"""
+    trends_html = f"""<section class="card" id="trends"><h2>30 / 90 / 365 day trends</h2><p class="muted">{esc(trend_scope)} Window ends at latest scheduled group run time. n is the number of observations contributing to each statistic.</p><div class="trend-grid">{''.join(window_cards)}</div></section>"""
 
     matrix_rows = []
     comp_cases = comparable.get("case_states") if comparable and isinstance(comparable.get("case_states"), dict) else {}
@@ -2213,111 +2426,37 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
         name, category = CHALLENGES.get(key, (key, "Other"))
         state = str(latest_cases.get(key, "unknown"))
         prev_state = str(comp_cases.get(key, "not selected")) if comparable else "—"
-        matrix_rows.append(f"<tr><td><code>{esc(key)}</code></td><td>{esc(name)}</td><td>{esc(category)}</td><td>{state_badge(state)}</td><td>{esc(prev_state)}</td></tr>")
-    matrix_html = f"""<section class="card"><h2>Latest challenge matrix</h2><div class="scroll"><table><thead><tr><th>Challenge key</th><th>Name</th><th>Category</th><th>Latest</th><th>Comparable run (strict group)</th></tr></thead><tbody>{''.join(matrix_rows) or '<tr><td colspan="5">No challenge states recorded.</td></tr>'}</tbody></table></div></section>"""
+        matrix_rows.append(f"<tr><td><code>{esc(key)}</code></td><td>{esc(name)}</td><td>{esc(category)}</td><td>{state_badge(state)}</td><td>{state_badge(prev_state) if prev_state in CASE_STATES else esc(prev_state)}</td></tr>")
+    matrix_html = f"""<section class="card" id="challenges"><h2>Latest challenge matrix</h2><div class="scroll" role="region" aria-label="Latest challenge matrix" tabindex="0"><table class="matrix"><thead><tr><th>Challenge key</th><th>Name</th><th>Category</th><th>Latest</th><th>Comparable run (strict group)</th></tr></thead><tbody>{''.join(matrix_rows) or '<tr><td colspan="5">No challenge states recorded.</td></tr>'}</tbody></table></div></section>"""
 
     change_rows = "".join(
-        f'<tr><td>{esc(time_text(c.get("at")))}</td><td>{esc(c.get("label"))}</td><td><code>{esc(short(c.get("old"), 18))}</code> → <code>{esc(short(c.get("new"), 18))}</code></td><td><a href="{esc(c.get("report_path") or "#")}index.html">{esc(c.get("run"))}</a></td></tr>'
+        f'<tr><td>{esc(time_text(c.get("at")))}</td><td>{esc(c.get("label"))}</td><td><code>{esc(short(c.get("old"), 18))}</code> → <code>{esc(short(c.get("new"), 18))}</code></td><td>{run_link({"report_path": c.get("report_path"), "evaluation_run_id": c.get("run")})}</td></tr>'
         for c in changes
     ) or '<tr><td colspan="4">No version changes recorded.</td></tr>'
-    changes_html = f"""<section class="card"><h2>Version changes</h2><div class="scroll"><table><thead><tr><th>At</th><th>Field</th><th>Change</th><th>Run</th></tr></thead><tbody>{change_rows}</tbody></table></div></section>"""
+    changes_html = f"""<section class="card"><h2>Version changes</h2><div class="scroll" role="region" aria-label="Version changes" tabindex="0"><table><thead><tr><th>At</th><th>Field</th><th>Change</th><th>Run</th></tr></thead><tbody>{change_rows}</tbody></table></div></section>"""
 
-    history_rows = []
-    for r in reversed(runs):
-        attempt = r.get('run_attempt', 1)
-        attempt_text = f"attempt {attempt}" + (" (rerun)" if attempt != 1 else "")
-        history_rows.append(
-            f"<tr><td>{esc(time_text(r.get('started_at')))}</td><td>{run_link(r)}</td><td>{actions_link(r)}</td><td>{esc(r.get('event'))}</td><td>{esc(attempt_text)}</td>"
-            f"<td>{esc(r.get('scoring_status'))}</td><td>{esc(r.get('exit_code') if r.get('exit_code') is not None else '—')}</td>"
-            f"<td>{esc(yes_no(r.get('score_eligible')))}</td><td>{esc(yes_no(r.get('baseline_eligible')))}</td>"
-            f"<td>{esc(fpct(r.get('pass_rate')))}</td><td>{fint(r.get('total_tokens'))}</td><td>{fint(r.get('turns'))}</td>"
-            f"<td>{esc(fpct(exact_error_ratio(r)))}</td><td>{fint(r.get('requests'))}</td>"
-            f"<td><code>{esc(short(r.get('framework_sha')))}</code> / <code>{esc(short(r.get('artex_sha')))}</code></td>"
-            f"<td><a href=\"{esc(r.get('report_path') or '')}index.html\">HTML</a> · <a href=\"{esc(r.get('report_path') or '')}detailed-report.json\">JSON</a></td></tr>"
-        )
-    history_html = f"""<section class="card"><h2>Run history</h2><p class="muted">{fint(len(runs))} archived runs · baseline-eligible {fint(baseline_count)} · exploratory/manual/incomplete records remain listed but are excluded from default trends/baselines when ineligible.</p><div class="scroll"><table><thead><tr><th>Started</th><th>Run</th><th>Actions</th><th>Event</th><th>Attempt</th><th>Scoring</th><th>Exit</th><th>Score eligible</th><th>Baseline eligible</th><th>Pass rate</th><th>Tokens</th><th>Turns</th><th>Noise</th><th>Requests</th><th>Framework / ARTEX</th><th>Links</th></tr></thead><tbody>{''.join(history_rows)}</tbody></table></div></section>"""
-    reruns = [r for r in runs if r.get("run_attempt", 1) != 1]
-    if reruns:
-        rerun_rows = "".join(
-            f"<tr><td>{time_text(r.get('started_at'))}</td><td>{run_link(r)}</td><td>{esc(r.get('workflow_run_id'))}</td><td>{esc(r.get('run_attempt'))}</td><td>{esc(r.get('scoring_status'))}</td><td>{esc(yes_no(r.get('baseline_eligible')))}</td><td>{esc(fpct(r.get('pass_rate')))}</td><td>{fint(r.get('total_tokens'))}</td></tr>"
-            for r in reversed(reruns)
-        )
-        rerun_html = f"""<section class="card"><h2>Rerun attempts (excluded from default baseline and trends)</h2><div class="scroll"><table><thead><tr><th>Started</th><th>Run</th><th>Workflow run</th><th>Attempt</th><th>Scoring</th><th>Baseline eligible</th><th>Pass rate</th><th>Tokens</th></tr></thead><tbody>{rerun_rows}</tbody></table></div></section>"""
-    else:
-        rerun_html = """<section class="card"><h2>Rerun attempts</h2><p class="muted">No rerun attempts archived. Default baselines and trends count only attempt 1; all attempts remain in history.</p></section>"""
-
-    html_text = f"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ARTEX nightly evaluation history</title>
-<style>
-  :root {{ --ink:#0f172a; --muted:#64748b; --line:#e2e8f0; --panel:#fff; --subtle:#f1f5f9; --accent:#2563eb; --ok:#15803d; --warn:#b45309; --bad:#b91c1c; --info:#0369a1; }}
-  * {{ box-sizing:border-box; }}
-  html,body {{ margin:0; padding:0; }}
-  body {{ font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; color:var(--ink); line-height:1.45; font-size:14px; }}
-  main {{ max-width:1240px; margin:0 auto; padding:20px 18px 48px; }}
-  h1 {{ font-size:26px; margin:0 0 6px; letter-spacing:-.02em; }}
-  h2 {{ font-size:17px; margin:0 0 11px; }}
-  h3 {{ font-size:13px; margin:0 0 8px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); }}
-  code {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; }}
-  a {{ color:var(--accent); }}
-  .muted {{ color:var(--muted); }}
-  .card {{ background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; margin:14px 0; }}
-  .grid {{ display:grid; gap:10px; margin:12px 0; }}
-  .grid.four {{ grid-template-columns:repeat(4,minmax(0,1fr)); }}
-  .kpi {{ border:1px solid var(--line); border-radius:10px; padding:12px; }}
-  .kpi-label {{ font-size:11px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); font-weight:700; }}
-  .kpi-value {{ font-size:23px; font-weight:750; margin:4px 0; letter-spacing:-.02em; }}
-  .kpi-meta {{ font-size:11px; color:var(--muted); }}
-  .badge {{ display:inline-flex; align-items:center; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:650; border:1px solid var(--line); background:var(--subtle); }}
-  .badge.ok,.badge.solved {{ background:#dcfce7; color:#14532d; border-color:#86efac; }}
-  .badge.warn {{ background:#fef3c7; color:#78350f; border-color:#fcd34d; }}
-  .badge.miss,.badge.bad {{ background:#fee2e2; color:#7f1d1d; border-color:#fca5a5; }}
-  table {{ width:100%; border-collapse:collapse; font-size:12.5px; }}
-  th {{ text-align:left; font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); border-bottom:2px solid var(--line); padding:7px 8px; vertical-align:bottom; }}
-  td {{ border-bottom:1px solid var(--line); padding:7px 8px; vertical-align:top; }}
-  tr:last-child td {{ border-bottom:none; }}
-  .scroll {{ overflow-x:auto; }}
-  .trend-grid {{ display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; }}
-  .trend-card {{ border:1px solid var(--line); border-radius:10px; padding:12px; }}
-  .trend {{ width:100%; height:auto; display:block; background:#fff; border-radius:6px; }}
-  .axis-label {{ font-size:9px; fill:var(--muted); }}
-  .point {{ fill:var(--accent); stroke:#fff; stroke-width:1; }}
-  .point.provisional {{ fill:#fff; stroke:var(--accent); stroke-width:2; }}
-  .trend-meta {{ display:grid; grid-template-columns:1fr 1fr; gap:5px 10px; margin-top:8px; font-size:11px; }}
-  .trend-meta div {{ display:flex; justify-content:space-between; gap:6px; border-bottom:1px dashed var(--line); padding-bottom:3px; }}
-  .trend-meta span {{ color:var(--muted); }}
-  .alerts {{ list-style:none; padding:0; margin:10px 0 0; }}
-  .alerts li {{ padding:8px 10px; border-radius:6px; margin:6px 0; background:#fef3c7; border-left:3px solid var(--warn); font-size:12.5px; }}
-  .alerts li.alert {{ background:#fee2e2; border-left-color:var(--bad); }}
-  .alerts li.info {{ background:#eff6ff; border-left-color:var(--info); }}
-  .alerts li.escalated {{ font-weight:700; }}
-  @media (max-width:980px) {{ .grid.four {{ grid-template-columns:1fr 1fr; }} .trend-grid {{ grid-template-columns:1fr; }} }}
-  @media (max-width:520px) {{ .grid.four {{ grid-template-columns:1fr; }} }}
-</style>
-</head>
-<body>
-<main>
-  <header>
-    <h1>ARTEX nightly evaluation history</h1>
-    <p class="muted">Public-safe summaries, comparable-group trends and exploratory baseline checks · latest chronological run {esc(time_text(latest.get('started_at')))} · {run_link(latest)} · {actions_link(latest)}</p>
-  </header>
-  {cards}
-  {baseline_html}
-  {comp_html}
-  {distribution_html}
-  {trends_html}
-  {matrix_html}
-  {changes_html}
-  {rerun_html}
-  {history_html}
-  <p class="muted">Sources: <a href="history.json">history.json</a> · per-run <code>detailed-report.json</code> and <code>index.html</code>. Model names are configured gateway aliases; upstream provider routing, retries, throttling and quota are not measured. Raw artifacts/logs are not published; public links point only to validated Actions run URLs.</p>
-</main>
-</body>
-</html>"""
+    html_text = public_page("ARTEX nightly evaluation history", f"""
+    <header class="hero">
+      <h1>ARTEX nightly evaluation history</h1>
+      <p class="muted">Scheduled first attempts only · public-safe summaries, comparable-group trends and exploratory baseline checks.</p>
+      <p class="muted">Latest scheduled run · {esc(time_text(latest.get('started_at')))} · {run_link(latest)} · {actions_link(latest)}</p>
+      <nav aria-label="Dashboard navigation">
+        {archive_link}
+        <a href="#baseline">Baseline &amp; alerts</a><a href="#trends">Trends</a>
+        <a href="#outcomes">Outcomes</a><a href="#challenges">Challenges</a>
+        <a href="#history">Scheduled history</a>
+      </nav>
+    </header>
+    {cards}
+    {baseline_html}
+    {comp_html}
+    {trends_html}
+    {distribution_html}
+    {matrix_html}
+    {changes_html}
+    {render_history(runs, archive=False)}""")
     return html_text, alerts
+
 
 def render_alert_list(alerts: list[dict[str, Any]]) -> str:
     if not alerts:
@@ -2329,7 +2468,7 @@ def render_alert_list(alerts: list[dict[str, Any]]) -> str:
         if a.get("escalated"):
             cls += " escalated"
         suffix = " · ESCALATED (also triggered on previous distinct same-config scheduled attempt-1 run)" if a.get("escalated") else ""
-        items.append(f'<li class="{cls.strip()}"><code>{esc(a.get("code"))}</code> {esc(a.get("message"))}{esc(suffix)}</li>')
+        items.append(f'<li class="{cls}">{badge(level, cls)}<code>{esc(a.get("code"))}</code> {esc(a.get("message"))}{esc(suffix)}</li>')
     return f'<ul class="alerts">{"".join(items)}</ul>'
 
 
@@ -2345,6 +2484,26 @@ def write_text(path: pathlib.Path, content: str) -> None:
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     tmp.write_text(content, encoding="utf-8")
     os.replace(tmp, path)
+
+
+def site_detail_html(archived: bytes, run: dict[str, Any]) -> bytes:
+    # Older public snapshots used different event labels and limitations.
+    # Keep the archived content verbatim and update only the known layout
+    # in the Pages copy. Current snapshots pass through byte for byte.
+    old_home = ' · <a href="../../../../index.html">history home</a>'.encode()
+    if old_home not in archived or b"<header>" not in archived or b"</header>" not in archived:
+        return archived
+    head, start, rest = archived.partition(b"<style>")
+    _, end, body = rest.partition(b"</style>")
+    if not start or not end or old_home not in body:
+        return archived
+    body = body.replace(b"<header>", b'<header class="hero">', 1)
+    body = body.replace(b'<div class="grid">', b'<div class="kpi-grid four">', 1)
+    body = body.replace(b'<div class="scroll">', b'<div class="scroll" tabindex="0">')
+    body = body.replace(old_home, b"", 1)
+    nav = f'<nav aria-label="Run navigation">{detail_navigation(run)}</nav>'
+    body = body.replace(b"</header>", nav.encode() + b"</header>", 1)
+    return head + start + PUBLIC_CSS.encode() + end + body
 
 
 def build_site(reports_dir: pathlib.Path, out_site: pathlib.Path, summary_md: pathlib.Path | None = None, focus_path: pathlib.Path | None = None) -> list[dict[str, Any]]:
@@ -2389,9 +2548,13 @@ def build_site(reports_dir: pathlib.Path, out_site: pathlib.Path, summary_md: pa
         for name in ("index.html", "detailed-report.json"):
             f = src / name
             if f.exists() and not f.is_symlink() and f.is_file() and f.stat().st_size <= 4_000_000:
-                shutil.copyfile(f, dest / name)
+                if name == "index.html":
+                    (dest / name).write_bytes(site_detail_html(f.read_bytes(), r))
+                else:
+                    shutil.copyfile(f, dest / name)
     index_html, _index_alerts = render_index_html(runs, None)
     write_text(out_site / "index.html", index_html)
+    write_text(out_site / "all-runs.html", render_all_runs_html(runs))
     summary_focus = focus or (max(runs, key=lambda r: (sort_time(r), r.get("_history_path", ""))) if runs else None)
     focus_baseline = baseline_for(summary_focus, runs) if summary_focus is not None else {}
     alerts = compute_alerts(summary_focus, runs, focus_baseline) if summary_focus is not None else []

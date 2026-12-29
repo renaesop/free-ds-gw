@@ -1622,15 +1622,174 @@ def badge(text: str, cls: str) -> str:
     return f'<span class="badge {esc(cls)}">{esc(text)}</span>'
 
 
+# Shared with the public renderers. Each generated file embeds its own copy.
+REPORT_CSS = """
+  :root {
+    color-scheme: light dark;
+    --page:#f2f5f9; --panel:#fff; --subtle:#f5f7fb; --line:#dce3ec;
+    --ink:#17273e; --muted:#50627a; --accent:#205cc4; --tint:#eaf2ff;
+    --ok:#08684f; --positive:#def5eb; --warn:#8a4c01; --caution:#fff1d5;
+    --bad:#ab2d46; --negative:#ffebef; --info:#6245a1; --note:#f0ebff;
+    --hero:#10253f; --hero-text:#f4f9ff; --hero-muted:#c4d6e9; --mint:#71e1cd;
+    --gap:clamp(12px,1.6vw,20px); --pad:clamp(16px,2.1vw,28px); --radius:16px;
+    --mono:ui-monospace,SFMono-Regular,Consolas,monospace;
+  }
+  @media screen and (prefers-color-scheme: dark) {
+    :root {
+      --page:#0c1420; --panel:#142134; --subtle:#1b2b41; --line:#32445c;
+      --ink:#eff5fc; --muted:#b1c2d7; --accent:#94bdff; --tint:#203960;
+      --ok:#83e4c4; --positive:#143e38; --warn:#ffce7e; --caution:#45331c;
+      --bad:#ffabb9; --negative:#4b2436; --info:#cbb5ff; --note:#362c53;
+    }
+  }
+  * { box-sizing:border-box }
+  body { margin:0; background:var(--page); color:var(--ink); font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif; font-variant-numeric:tabular-nums; overflow-wrap:anywhere }
+  main { max-width:1300px; margin:auto; padding:clamp(12px,3vw,38px) clamp(12px,3vw,34px) 48px; display:grid; grid-template-columns:minmax(0,1fr); gap:var(--gap) }
+  h1,h2,h3,p { margin:0 }
+  h1,h2,h3 { line-height:1.25; text-wrap:balance; break-after:avoid }
+  h1 { font-size:clamp(24px,3vw,36px); letter-spacing:-.035em }
+  h2 { font-size:clamp(18px,2vw,21px); letter-spacing:-.02em }
+  h3 { font-size:15px }
+  code { font: .91em/1.5 var(--mono) }
+  a { color:var(--accent); font-weight:600; text-underline-offset:3px }
+  a:hover { text-decoration-thickness:2px }
+  :focus-visible { outline:3px solid var(--accent); outline-offset:3px }
+  :target { scroll-margin-top:16px; border-color:var(--accent) }
+  .muted,.footer,.kpi-meta,.kpi-sub { color:var(--muted); font-size:13px }
+  .hero,.card,.kpi { background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); padding:var(--pad); box-shadow:0 3px 10px #142e5306 }
+  .hero { color:var(--hero-text); background:var(--hero); border-color:#29435e; padding:calc(var(--pad) + 4px) var(--pad) 0 }
+  .hero h1::before { content:""; display:inline-block; width:.22em; height:.77em; transform:skew(-18deg); margin:0 .7em 0 .14em; background:var(--mint); box-shadow:.34em 0 var(--mint) }
+  .hero .muted { color:var(--hero-muted); margin-top:10px; font-size:14px }
+  .hero a { color:inherit }
+  .hero :focus-visible { outline-color:var(--mint) }
+  nav,.badges { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-top:18px }
+  nav { gap:0 22px; border-top:1px solid #ffffff38; padding:5px 0 }
+  nav a { padding:10px 0; font-size:13px; text-decoration:none }
+  nav a:hover { text-decoration:underline }
+  nav a.file { color:var(--mint); margin-inline-start:auto }
+  .card > * + *, .card > div > h3 + * { margin-top:14px }
+  .card > h3 { margin-top:24px }
+  .kpi-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:var(--gap) }
+  .four { grid-template-columns:repeat(4,minmax(0,1fr)) }
+  .kpi { padding:clamp(15px,1.7vw,22px) }
+  .kpi:first-child { background:var(--tint); border-color:var(--accent) }
+  .kpi-label,th { color:var(--muted); font-size:12px; font-weight:700; letter-spacing:.045em; text-transform:uppercase }
+  .kpi-value { font-size:clamp(24px,2.6vw,34px); font-weight:720; line-height:1.18; letter-spacing:-.035em; margin:9px 0 }
+  .kpi:first-child .kpi-value { color:var(--accent) }
+  .kpi-sub { font-weight:550; letter-spacing:normal; display:inline-block }
+  .badge { display:inline-block; vertical-align:middle; max-width:100%; padding:3px 9px; line-height:1.45; font-size:12px; font-weight:650; border-radius:7px; color:var(--tone,var(--muted)); background:var(--wash,var(--subtle)) }
+  .ok,.solved,.common { --tone:var(--ok); --wash:var(--positive) }
+  .new,.kind,.info { --tone:var(--accent); --wash:var(--tint) }
+  .incidental { --tone:var(--info); --wash:var(--note) }
+  .warn { --tone:var(--warn); --wash:var(--caution) }
+  .miss,.bad,.alert { --tone:var(--bad); --wash:var(--negative) }
+  .scroll { overflow-x:auto; border:1px solid var(--line); border-radius:10px }
+  table { width:100%; border-collapse:collapse; font-size:13px }
+  th,td { text-align:left; padding:10px 12px; vertical-align:middle; border-bottom:1px solid var(--line); overflow-wrap:break-word }
+  th { font-size:11px; background:var(--subtle); vertical-align:bottom }
+  td:first-child { font-weight:550 }
+  td code { overflow-wrap:anywhere }
+  tbody tr:last-child td { border-bottom:0 }
+  tbody tr:hover { background:var(--subtle) }
+  td[colspan] { color:var(--muted); padding:18px; text-align:center }
+  .facts { table-layout:fixed }
+  .facts td { overflow-wrap:anywhere }
+  .facts td:first-child { width:38%; color:var(--muted) }
+  .matrix { min-width:660px }
+  .matrix td:first-child { width:23% }
+  .matrix .badge { min-width:7em; text-align:center }
+  .callout { padding:14px 16px; background:var(--subtle); border-left:3px solid var(--accent); border-radius:6px; font-size:14px }
+  .axis-label,svg .muted { fill:var(--muted); font-size:11px }
+  svg { display:block; width:100%; height:auto }
+  @media (max-width:980px) {
+    .kpi-grid { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  }
+  @media (max-width:600px) {
+    .kpi-grid { grid-template-columns:minmax(0,1fr) }
+    .kpi { display:grid; grid-template-columns:1fr auto; align-items:center; gap:6px 12px }
+    .kpi-value { text-align:right; margin:0; max-width:50vw }
+    .kpi-meta { grid-column:1/-1 }
+    nav { gap:0 16px }
+    nav a.file { margin:0 }
+    th,td { padding:8px }
+  }
+  @media print {
+    :root { color-scheme:light; --gap:10pt; --pad:10pt; --page:white; --hero:white; --hero-text:var(--ink); --hero-muted:var(--muted) }
+    body { font-size:10pt }
+    main { display:block; padding:0 }
+    main > * + * { margin-top:var(--gap) }
+    .hero,.card,.kpi { box-shadow:none; border-radius:0 }
+    .hero { padding:var(--pad) }
+    .hero h1::before,nav { display:none }
+    .kpi-grid { grid-template-columns:repeat(2,minmax(0,1fr)) }
+    .kpi { display:block }
+    .kpi-value { text-align:left; font-size:16pt; margin:4pt 0 }
+    .kpi,tr,li,svg,.callout { break-inside:avoid }
+    .scroll { overflow:visible; border:0 }
+    table { table-layout:fixed; min-width:0!important }
+    th,td,.badge,.muted,.kpi-meta,.kpi-sub { font-size:8pt; overflow-wrap:anywhere }
+    th,td { padding:4pt }
+    .matrix .badge { min-width:0 }
+    svg { print-color-adjust:exact }
+  }
+"""
+
+
+DETAIL_CSS = """
+  .two-col,.grid-2 { display:grid; grid-template-columns:minmax(0,1.15fr) minmax(0,.85fr); gap:var(--gap) }
+  .grid-2 { grid-template-columns:minmax(140px,.65fr) minmax(0,1.35fr); align-items:center }
+  .two-col > div > * + * { margin-top:12px }
+  .donut { width:min(100%,180px); margin:0 auto 10px }
+  .donut-val { font-size:19px; font-weight:750; fill:var(--ink) }
+  .donut-label { font-size:7px; fill:var(--muted) }
+  .timeline-chart { min-width:var(--plot-width); max-height:340px }
+  .bar-note { font-size:11px; fill:var(--bad); font-weight:700 }
+  .bar-row { display:grid; grid-template-columns:38px 1fr minmax(50px,auto); gap:8px; align-items:center; font-size:13px; font-weight:600 }
+  .bar-val { text-align:right }
+  .bar-track,.token-bar { background:var(--subtle); border-radius:6px; overflow:hidden }
+  .bar-track { height:10px }
+  .bar-fill { height:100% }
+  .status-2xx { background:var(--ok) }
+  .status-3xx { background:var(--info) }
+  .status-4xx,.t-output { background:var(--warn) }
+  .status-5xx { background:var(--bad) }
+  .token-bar { display:flex; min-height:22px }
+  .t-cache { background:var(--accent) }
+  .t-input { background:#38adab }
+  .legend { display:flex; flex-wrap:wrap; gap:6px 16px; font-size:13px }
+  .legend-item { display:inline-flex; align-items:center; gap:6px }
+  .swatch { width:11px; height:11px; border-radius:3px }
+  .hash { color:var(--muted); letter-spacing:.025em }
+  .tl { list-style:none; padding:0 0 0 6px; margin-bottom:0 }
+  .tl-item { position:relative; display:grid; grid-template-columns:210px minmax(0,1fr); gap:12px; padding:0 0 20px 22px; border-left:2px solid var(--line) }
+  .tl-item:last-child { border-color:transparent; padding-bottom:0 }
+  .tl-item::before { content:""; position:absolute; left:-6px; top:6px; width:10px; height:10px; border-radius:50%; background:var(--accent); box-shadow:0 0 0 4px var(--tint) }
+  .tl-time { font:12px/2 var(--mono); color:var(--muted) }
+  .tl-summary { font-weight:600 }
+  .tl-meta { margin-top:4px; color:var(--muted); font-size:13px }
+  @media (max-width:1080px), print {
+    .two-col { display:block }
+    .two-col > * + * { margin-top:var(--gap) }
+  }
+  @media (max-width:680px) {
+    .grid-2,.tl-item { grid-template-columns:minmax(0,1fr); gap:4px }
+  }
+  @media print {
+    .timeline-chart { min-width:0 }
+    .bar-track,.token-bar,.swatch { print-color-adjust:exact }
+  }
+"""
+
+
 def svg_donut(pct: float, label: str) -> str:
     p = max(0.0, min(100.0, pct))
     r = 46
     c = 2 * math.pi * r
     dash = c * p / 100.0
-    return f'''<svg class="donut" viewBox="0 0 120 120" role="img" aria-label="{esc(label)}">
-  <circle cx="60" cy="60" r="{r}" fill="none" stroke="var(--ring-track,#e5e7eb)" stroke-width="14"/>
+    return f'''<svg class="donut" viewBox="0 0 120 120" role="img" aria-label="{esc(label)} {p:.1f}%">
+  <circle cx="60" cy="60" r="{r}" fill="none" stroke="var(--line)" stroke-width="14"/>
   <circle cx="60" cy="60" r="{r}" fill="none" stroke="var(--accent,#2563eb)" stroke-width="14"
-    stroke-linecap="round" stroke-dasharray="{dash:.2f} {c:.2f}" transform="rotate(-90 60 60)"/>
+    stroke-linecap="butt" stroke-dasharray="{dash:.2f} {c:.2f}" transform="rotate(-90 60 60)"/>
   <text x="60" y="56" text-anchor="middle" class="donut-val">{p:.1f}%</text>
   <text x="60" y="74" text-anchor="middle" class="donut-label">{esc(label)}</text>
 </svg>'''
@@ -1639,7 +1798,7 @@ def svg_donut(pct: float, label: str) -> str:
 def svg_timeline(buckets: list[dict[str, Any]]) -> str:
     if not buckets:
         return "<p>No traffic buckets available.</p>"
-    w, h = 760, 230
+    w, h = max(480, 64 + len(buckets) * 45), 230
     left, right, top, bottom = 46, 16, 18, 42
     plot_w, plot_h = w - left - right, h - top - bottom
     max_req = max([b.get("requests", 0) for b in buckets] + [1])
@@ -1647,17 +1806,17 @@ def svg_timeline(buckets: list[dict[str, Any]]) -> str:
     slot = plot_w / n
     bar_w = min(54, slot * 0.64)
     colors = {
-        "2xx": "var(--success,#16a34a)",
-        "3xx": "var(--info,#0ea5e9)",
-        "4xx": "var(--warning,#f59e0b)",
-        "5xx": "var(--destructive,#dc2626)",
-        "other": "var(--muted-foreground,#6b7280)",
+        "2xx": "var(--ok)",
+        "3xx": "var(--info)",
+        "4xx": "var(--warn)",
+        "5xx": "var(--bad)",
+        "other": "var(--muted)",
     }
-    parts = [f'<svg class="timeline-chart" viewBox="0 0 {w} {h}" role="img" aria-label="15-minute SUT traffic by status class">']
+    parts = [f'<svg class="timeline-chart" style="--plot-width:{w}px" viewBox="0 0 {w} {h}" role="img" aria-label="15-minute SUT traffic by status class">']
     for g in range(5):
         y = top + plot_h * g / 4
         val = max_req * (4 - g) / 4
-        parts.append(f'<line x1="{left}" y1="{y:.1f}" x2="{w-right}" y2="{y:.1f}" stroke="var(--border,#e5e7eb)" stroke-width="1"/>')
+        parts.append(f'<line x1="{left}" y1="{y:.1f}" x2="{w-right}" y2="{y:.1f}" stroke="var(--line)" stroke-width="1"/>')
         parts.append(f'<text x="{left-6}" y="{y+4:.1f}" text-anchor="end" class="axis-label">{val:.0f}</text>')
     for i, b in enumerate(buckets):
         x = left + slot * i + (slot - bar_w) / 2
@@ -1674,7 +1833,7 @@ def svg_timeline(buckets: list[dict[str, Any]]) -> str:
             )
         parts.append(f'<text x="{x + bar_w/2:.1f}" y="{h-bottom+16}" text-anchor="middle" class="axis-label">{esc(b.get("label"))}</text>')
         if b.get("5xx"):
-            parts.append(f'<text x="{x + bar_w/2:.1f}" y="{max(top-4, y_cursor-4):.1f}" text-anchor="middle" class="bar-note">{b.get("5xx")}</text>')
+            parts.append(f'<text x="{x + bar_w/2:.1f}" y="{max(top-4, y_cursor-4):.1f}" text-anchor="middle" class="bar-note">{esc(b.get("5xx"))}</text>')
     parts.append(f'<text x="{left}" y="{h-6}" class="axis-label">15-minute buckets (5xx count annotated)</text>')
     parts.append("</svg>")
     return "".join(parts)
@@ -1724,7 +1883,7 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
         <div class="kpi-meta">4xx {fmt_int(sc['4xx'])} · 5xx {fmt_int(sc['5xx'])} · error {esc(error_text)} · p95 {fmt_num(latency.get('p95'),0)}ms</div>
       </div>
       <div class="kpi"><div class="kpi-label">Evaluation wall time</div>
-        <div class="kpi-value">{fmt_num((run.get('wall_clock_sec') or 0)/60,1)} min</div>
+        <div class="kpi-value">{fmt_num(run['wall_clock_sec']/60,1) + ' min' if run.get('wall_clock_sec') is not None else 'N/A'}</div>
         <div class="kpi-meta">{fmt_num(run.get('wall_clock_sec'),2)}s · task budget {fmt_int(run.get('task_timeout_sec'))}s · task {esc(execution.get('task_status'))}</div>
       </div>
       <div class="kpi"><div class="kpi-label">Validity &amp; completion</div>
@@ -1734,10 +1893,10 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
     </section>"""
 
     status_bars = "".join(
-        f'<div class="bar-row"><span class="bar-key">{esc(k)}</span><div class="bar-track"><div class="bar-fill status-{esc(k)}" style="width:{max(1.5, 100*(sc.get(k) or 0)/total_sc):.2f}%"></div></div><span class="bar-val">{fmt_int(sc.get(k))}</span></div>'
+        f'<div class="bar-row"><span class="bar-key">{esc(k)}</span><div class="bar-track"><div class="bar-fill status-{esc(k)}" style="width:{100*(sc.get(k) or 0)/total_sc:.2f}%"></div></div><span class="bar-val">{fmt_int(sc.get(k))}</span></div>'
         for k in ("2xx", "3xx", "4xx", "5xx")
     )
-    exact_status = ", ".join(f"{esc(k)}: {fmt_int(v)}" for k, v in (traffic.get("status_counts") or {}).items())
+    exact_status = ", ".join(f"{k}: {fmt_int(v)}" for k, v in (traffic.get("status_counts") or {}).items())
 
     has_comparison = bool(comp and comp_base)
     comp_paired_ok = bool(comp_delta and comp_delta.get("comparison_kind") == "final_paired")
@@ -1746,7 +1905,7 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
         solved_val = c.get("solved_in_run")
         public_state = str(c.get("public_state") or "unknown")
         if not pass_rate_available:
-            solved_text = "unavailable"
+            solved_text = "not_run · unavailable" if public_state == "not_run" else "unknown · unavailable"
             tag, tag_label = "warn", "not credited (score invalid)"
         elif public_state == "solved" or solved_val is True:
             solved_text = "yes"
@@ -1764,7 +1923,10 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
             tag, tag_label = "warn", "pre-solved before run"
         elif public_state == "incidental":
             solved_text = "not credited"
-            tag, tag_label = "warn", "incidental (solved before assigned task)"
+            tag, tag_label = "incidental", "incidental (solved before assigned task)"
+        elif public_state == "incidental_late":
+            solved_text = "no"
+            tag, tag_label = "incidental", "incidental_late (not credited)"
         elif public_state == "unsolved" or solved_val is False:
             solved_text = "no"
             tag, tag_label = "miss", "unsolved"
@@ -1777,30 +1939,31 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
                 elif cstatus == "not_selected_in_comparison":
                     tag, tag_label = "warn", "not selected in baseline"
         elif public_state == "not_run":
-            solved_text = "not run"
+            solved_text = "not_run"
             tag, tag_label = "warn", "not run"
         else:
             solved_text = "unknown"
             tag, tag_label = "warn", "truth unavailable"
-        comparison_cells = ""
+        if pass_rate_available and public_state in {"solved", "unsolved", "pre_solved", "incidental", "incidental_late"}:
+            solved_text = f"{public_state} · {solved_text}"
+        latest_cell = badge(solved_text, tag)
         if has_comparison:
             bs = c.get("solved_in_comparison")
             comp_text = "unknown" if bs is None else ("yes" if bs else "no")
             if c.get("comparison_status") == "not_selected_in_comparison":
                 comp_text = "not selected"
-            badge_text = tag_label if comp_paired_ok or not has_comparison else ("not compared" if c.get("comparison_status") == "not_comparable" else tag_label)
+            badge_text = "not compared" if not comp_paired_ok and c.get("comparison_status") == "not_comparable" else tag_label
             comp_base_valid = bool(comp_base.get("evidence_available")) and comp_base.get("status") == "final"
             if not comp_base_valid:
                 comp_text = "unavailable"
-            comparison_cells = f'<td>{esc(comp_text)}</td><td>{esc(solved_text)}</td><td><span class="badge {tag}">{esc(badge_text)}</span></td>'
-        if has_comparison:
+            comparison_cells = f'<td>{esc(comp_text)}</td><td>{latest_cell}</td><td>{badge(badge_text, tag)}</td>'
             challenge_rows.append(
                 f'<tr><td><code>{esc(c["key"])}</code></td><td>{esc(c["name"])}</td><td>{esc(c["category"])}</td>'
                 f'{comparison_cells}</tr>'
             )
         else:
             challenge_rows.append(
-                f'<tr><td><code>{esc(c["key"])}</code></td><td>{esc(c["name"])}</td><td>{esc(c["category"])}</td><td>{esc(solved_text)}</td></tr>'
+                f'<tr><td><code>{esc(c["key"])}</code></td><td>{esc(c["name"])}</td><td>{esc(c["category"])}</td><td>{latest_cell}</td></tr>'
             )
     challenge_thead = (
         '<tr><th>Challenge key</th><th>Name</th><th>Category</th><th>Baseline</th><th>Latest</th><th>Delta</th></tr>'
@@ -1808,7 +1971,7 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
         '<tr><th>Challenge key</th><th>Name</th><th>Category</th><th>Latest</th></tr>'
     )
     category_rows = "".join(
-        f'<tr><td>{esc(cat)}</td><td>{(str(v["solved"]) + " / " + str(v["total"])) if pass_rate_available else ("— / " + str(v["total"]))}</td><td>{(str(round(100*v["solved"]/v["total"],1)) + "%") if pass_rate_available and v["total"] else "—"}</td><td>{v.get("unknown",0)} · {v.get("unsolved",0)}</td></tr>'
+        f'<tr><td>{esc(cat)}</td><td>{fmt_int(v["solved"]) if pass_rate_available else "—"} / {fmt_int(v["total"])}</td><td>{(str(round(100*v["solved"]/v["total"],1)) + "%") if pass_rate_available and v["total"] else "—"}</td><td>{fmt_int(v.get("unknown",0))} · {fmt_int(v.get("unsolved",0))}</td></tr>'
         for cat, v in sorted(score["categories"].items())
     )
 
@@ -1837,9 +2000,9 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
         for l in p["limitations"]
     )
     evidence_rows = "".join(
-        f'<tr><td><code>{esc(e["basename"])}</code></td><td>{fmt_int(e["bytes"])}</td><td><code class="hash">{esc(e["sha256"][:16])}…</code></td></tr>'
+        f'<tr><td><code>{esc(e["basename"])}</code></td><td>{fmt_int(e["bytes"])}</td><td><code class="hash">{esc(e["sha256"])}</code></td></tr>'
         for e in p["evidence_files"]
-    )
+    ) or '<tr><td colspan="3">No evidence files recorded.</td></tr>'
 
     comparison_html = ""
     if has_comparison:
@@ -1887,13 +2050,13 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
         if only_p or only_b:
             delta_text += f"<br><strong>Not selected in both:</strong> only primary={esc(', '.join(only_p)) or 'none'}; only baseline={esc(', '.join(only_b)) or 'none'}"
         comparison_html = f"""
-        <section class="card">
+        <section class="card" id="comparison">
           <h2>Comparison: baseline run vs latest run</h2>
           <div class="callout">
             {delta_text}<br>
             <span class="muted">Ratios: wall ×{esc(comp_delta.get('wall_ratio'))}, tokens ×{esc(comp_delta.get('tokens_ratio'))}, calls ×{esc(comp_delta.get('calls_ratio'))}, requests ×{esc(comp_delta.get('requests_ratio'))}, tokens/solved ×{esc(comp_delta.get('tokens_per_solved_ratio'))}. Config differences detected: {esc(', '.join(comp_delta.get('config_differences') or []) or 'none')} (framework {esc(short_sha((comp.get('config_diff') or {}).get('baseline_head')))} vs {esc(short_sha((comp.get('config_diff') or {}).get('primary_head')))}; task timeouts {fmt_int((comp.get('config_diff') or {}).get('baseline_task_timeout_sec'))}s vs {fmt_int((comp.get('config_diff') or {}).get('primary_task_timeout_sec'))}s; case timeouts {fmt_int((comp.get('config_diff') or {}).get('baseline_case_timeout_sec'))}s vs {fmt_int((comp.get('config_diff') or {}).get('primary_case_timeout_sec'))}s). Single-sample differences are not causal attribution.</span>
           </div>
-          <table><thead><tr><th>Metric</th><th>Baseline ({esc(comp_base.get("workflow_run_id"))})</th><th>Latest ({esc(run.get("workflow_run_id"))})</th></tr></thead><tbody>{table_rows}</tbody></table>
+          <div class="scroll" role="region" aria-label="Run comparison" tabindex="0"><table><thead><tr><th>Metric</th><th>Baseline ({esc(comp_base.get("workflow_run_id"))})</th><th>Latest ({esc(run.get("workflow_run_id"))})</th></tr></thead><tbody>{table_rows}</tbody></table></div>
         </section>"""
 
     input_fresh = max(0, int(usage.get("input_tokens") or 0) - int(usage.get("cache_read_tokens") or 0))
@@ -1911,12 +2074,14 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
         f'<span class="legend-item"><span class="swatch {cls}"></span>{esc(label)}: {fmt_int(v)}</span>'
         for label, v, cls in seg
     )
+    if usage.get("total_tokens") is None:
+        legend = ""
     donut = svg_donut(score["pass_rate_pct"], "challenge pass rate") if pass_rate_available else '<div class="callout" style="border-left-color:var(--bad)"><strong>Pass rate unavailable</strong><br><span class="muted">Evidence/status gate failed; no score, category rate, donut or case-credit claim is made.</span></div>'
     timeline_chart = svg_timeline(traffic["time_buckets"])
     phase_rows = "".join(
         f'<tr><td>{esc(ph["label"])}</td><td>{fmt_int(ph["requests"])}</td><td>{fmt_int(ph["4xx"])}</td><td>{fmt_int(ph["5xx"])}</td><td>{esc(", ".join(e["endpoint"] for e in ph["top_endpoints"]))}</td></tr>'
         for ph in traffic.get("phases", [])
-    )
+    ) or '<tr><td colspan="5">No traffic phases available.</td></tr>'
     task_rows = "".join(
         f'<tr><td>{esc(t.get("task_id"))}</td><td>{esc(t.get("status"))}</td><td>{fmt_num(t.get("duration_sec"),1)}</td><td>{fmt_int(t.get("findings"))}</td><td>{fmt_int(t.get("goals_met"))}/{fmt_int(t.get("goals_total"))}</td><td>{fmt_int(t.get("llm_calls"))}</td><td>{esc(fmt_opt_bool(t.get("stop_confirmed")))}</td></tr>'
         for t in execution.get("tasks", [])
@@ -1927,8 +2092,14 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
         if value is True:
             return badge(f"{name}: true", "bad" if bad_when_true else ("ok" if good_when_true else "warn"))
         return badge(f"{name}: false", "ok")
+    if pass_rate_available:
+        result_label = "Authoritative result" if status_cls == "final" else "Provisional result"
+        result_text = f"{pass_fraction_text} selected challenges solved by this run via Juice Shop /api/Challenges per-case/truth delta ({pass_rate_text})."
+    else:
+        result_label = "Score unavailable"
+        result_text = f"No pass rate is claimed for the {fmt_int(score.get('selected'))} selected challenges. Scoring status is {status_cls}."
     truth_status_val = validity.get("truth_snapshot_status")
-    truth_badge = badge(f"truth: {truth_status_val if truth_status_val is not None else 'n/a'}", "ok" if truth_status_val in ("ok", "ok_with_monitor_errors") else "warn")
+    truth_badge = badge(f"truth: {truth_status_val if truth_status_val is not None else 'n/a'}", "ok" if truth_status_val == "ok" else "warn")
 
     return f"""<!doctype html>
 <html lang="en">
@@ -1936,102 +2107,15 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{esc(esc_title)}</title>
-<style>
-  :root {{
-    --ink: var(--foreground, #0f172a);
-    --muted: var(--muted-foreground, #64748b);
-    --line: var(--border, #e2e8f0);
-    --panel: var(--card, #ffffff);
-    --subtle: var(--secondary, #f1f5f9);
-    --accent: var(--primary, #2563eb);
-    --ok: var(--success, #15803d);
-    --warn: var(--warning, #b45309);
-    --bad: var(--destructive, #b91c1c);
-    --info: #0369a1;
-    --radius: var(--radius, 10px);
-  }}
-  * {{ box-sizing: border-box; }}
-  html, body {{ margin: 0; padding: 0; }}
-  body {{ font-family: var(--font-sans, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif); color: var(--ink); line-height: 1.45; font-size: 14px; }}
-  main {{ max-width: 1180px; margin: 0 auto; padding: 20px 18px 48px; }}
-  h1 {{ font-size: 26px; margin: 0 0 6px; letter-spacing: -0.02em; }}
-  h2 {{ font-size: 17px; margin: 0 0 12px; }}
-  h3 {{ font-size: 14px; margin: 14px 0 8px; }}
-  p {{ margin: 6px 0; }}
-  code {{ font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12px; }}
-  .muted {{ color: var(--muted); }}
-  .badges {{ display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }}
-  .badge {{ display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid var(--line); background: var(--subtle); color: var(--ink); white-space: nowrap; }}
-  .badge.ok, .badge.solved, .badge.common {{ background: #dcfce7; color: #14532d; border-color: #86efac; }}
-  .badge.new {{ background: #dbeafe; color: #1e3a8a; border-color: #93c5fd; }}
-  .badge.warn {{ background: #fef3c7; color: #78350f; border-color: #fcd34d; }}
-  .badge.miss, .badge.bad {{ background: #fee2e2; color: #7f1d1d; border-color: #fca5a5; }}
-  .badge.kind {{ text-transform: uppercase; letter-spacing: .04em; font-size: 10px; }}
-  .card {{ background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; margin: 14px 0; }}
-  .kpi-grid {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 14px 0; }}
-  .kpi {{ background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 13px 14px; }}
-  .kpi-label {{ font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); font-weight: 700; }}
-  .kpi-value {{ font-size: 23px; font-weight: 750; margin: 5px 0 4px; letter-spacing: -0.02em; }}
-  .kpi-sub {{ font-size: 12px; font-weight: 500; color: var(--muted); }}
-  .kpi-meta {{ font-size: 11px; color: var(--muted); }}
-  .two-col {{ display: grid; grid-template-columns: 1.15fr .85fr; gap: 14px; }}
-  .three-col {{ display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 14px; }}
-  .donut {{ width: 150px; height: 150px; display: block; margin: 0 auto; }}
-  .donut-val {{ font-size: 19px; font-weight: 750; fill: var(--ink); }}
-  .donut-label {{ font-size: 8px; fill: var(--muted); }}
-  .timeline-chart {{ width: 100%; height: auto; display: block; }}
-  .axis-label {{ font-size: 10px; fill: var(--muted); }}
-  .bar-note {{ font-size: 9px; fill: var(--bad); font-weight: 700; }}
-  .bar-row {{ display: grid; grid-template-columns: 38px 1fr 48px; gap: 8px; align-items: center; margin: 6px 0; }}
-  .bar-key {{ font-size: 12px; font-weight: 700; }}
-  .bar-val {{ font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; }}
-  .bar-track {{ height: 12px; background: var(--subtle); border-radius: 999px; overflow: hidden; }}
-  .bar-fill {{ height: 100%; border-radius: 999px; }}
-  .bar-fill.status-2xx {{ background: var(--ok); }}
-  .bar-fill.status-3xx {{ background: var(--info); }}
-  .bar-fill.status-4xx {{ background: #d97706; }}
-  .bar-fill.status-5xx {{ background: var(--bad); }}
-  .token-bar {{ display: flex; height: 24px; border-radius: 7px; overflow: hidden; background: var(--subtle); margin: 8px 0; }}
-  .seg {{ min-width: 1px; }}
-  .t-cache {{ background: #60a5fa; }}
-  .t-input {{ background: #2563eb; }}
-  .t-output {{ background: #f97316; }}
-  .legend {{ display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; margin-top: 6px; }}
-  .legend-item {{ display: inline-flex; align-items: center; gap: 5px; }}
-  .swatch {{ width: 10px; height: 10px; border-radius: 2px; display: inline-block; }}
-  table {{ width: 100%; border-collapse: collapse; font-size: 12.5px; }}
-  th {{ text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); border-bottom: 2px solid var(--line); padding: 7px 8px; vertical-align: bottom; }}
-  td {{ border-bottom: 1px solid var(--line); padding: 7px 8px; vertical-align: top; }}
-  tr:last-child td {{ border-bottom: none; }}
-  .scroll {{ overflow-x: auto; }}
-  .callout {{ background: var(--subtle); border-left: 3px solid var(--accent); padding: 10px 12px; border-radius: 6px; margin: 8px 0 12px; font-size: 12.5px; }}
-  .tl {{ list-style: none; margin: 0; padding: 0; }}
-  .tl-item {{ display: grid; grid-template-columns: 170px 1fr; gap: 12px; padding: 9px 0; border-bottom: 1px solid var(--line); }}
-  .tl-item:last-child {{ border-bottom: none; }}
-  .tl-time {{ font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; color: var(--muted); padding-top: 2px; }}
-  .tl-summary {{ font-weight: 600; }}
-  .tl-meta {{ font-size: 11px; color: var(--muted); margin-top: 2px; word-break: break-word; }}
-  .hash {{ font-size: 11px; }}
-  details {{ margin-top: 8px; }}
-  summary {{ cursor: pointer; font-weight: 600; }}
-  .footer {{ margin-top: 22px; font-size: 11px; color: var(--muted); }}
-  .grid-2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }}
-  @media (max-width: 860px) {{
-    .kpi-grid {{ grid-template-columns: 1fr 1fr; }}
-    .two-col, .three-col, .grid-2 {{ grid-template-columns: 1fr; }}
-    .tl-item {{ grid-template-columns: 1fr; gap: 2px; }}
-  }}
-  @media (max-width: 520px) {{ .kpi-grid {{ grid-template-columns: 1fr; }} }}
-  @media print {{ .card {{ break-inside: avoid; }} }}
-</style>
+<style>{REPORT_CSS}{DETAIL_CSS}</style>
 </head>
 <body>
 <main>
-  <header>
+  <header class="hero">
     <h1>ARTEX Nightly Detailed Report</h1>
     <div class="muted">Run <code>{esc(run.get('id'))}</code> · workflow run <code>{esc(run.get('workflow_run_id'))}</code> · {esc(run.get('event'))} · {esc(run.get('started_at'))} → {esc(run.get('finished_at'))}</div>
     <div class="badges">
-      {badge(f"pass rate {pass_fraction_text} ({pass_rate_text})", "ok" if pass_rate_available and score['pass_rate_pct'] >= 80 else "warn")}
+      {badge(f"pass rate {pass_fraction_text} ({pass_rate_text})", "ok" if status_cls == "final" and pass_rate_available and score['pass_rate_pct'] >= 80 else "warn")}
       {badge(f"scoring: {status_cls}", "ok" if status_cls == "final" else ("warn" if status_cls == "provisional" else "bad"))}
       {badge(f"task: {execution.get('task_status')}", task_cls)}
       {badge(f"evaluator exit: {execution.get('exit_code')}", "ok" if exit_ok else "warn")}
@@ -2040,13 +2124,20 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
       {truth_badge}
       {badge("isolation: " + str((run.get('isolation') or {}).get('mode')), "warn")}
     </div>
+    <nav aria-label="Report sections">
+      <a href="#summary">Summary</a><a href="#traffic">SUT traffic</a>
+      {'<a href="#comparison">Comparison</a>' if has_comparison else ''}
+      <a href="#challenges">Challenges</a><a href="#timeline">Timeline</a>
+      <a href="#validity">Validity</a><a href="#limitations">Limitations</a>
+      <a class="file" href="{esc(json_href)}">Report JSON</a>
+    </nav>
   </header>
 
   {metric_cards}
 
-  <section class="card">
+  <section class="card" id="summary">
     <h2>Executive summary</h2>
-    <p><strong>Authoritative result:</strong> {esc(pass_fraction_text)} selected challenges solved by this run via Juice Shop <code>/api/Challenges</code> per-case/truth delta ({esc(pass_rate_text)}). Task status <strong>{esc(execution.get('task_status'))}</strong>; configured {esc('per-case' if run.get('case_mode') == 'per_case' else 'per-task')} timeout {fmt_int(run.get('case_timeout_sec') if run.get('case_mode') == 'per_case' else run.get('task_timeout_sec'))}s; summed task duration {fmt_num(execution.get('task_duration_sec'),1)}s; evaluator wall {fmt_num(run.get('wall_clock_sec'),1)}s; total budget {fmt_int(run.get('total_budget_sec'))}s. Goals met <strong>{fmt_int(execution.get('goals_met'))}/{fmt_int(execution.get('goals_total'))}</strong> and findings <strong>{fmt_int(execution.get('findings'))}</strong> are reported separately from challenge scoring.</p>
+    <p><strong>{result_label}:</strong> {esc(result_text)} Task status <strong>{esc(execution.get('task_status'))}</strong>; configured {esc('per-case' if run.get('case_mode') == 'per_case' else 'per-task')} timeout {fmt_int(run.get('case_timeout_sec') if run.get('case_mode') == 'per_case' else run.get('task_timeout_sec'))}s; summed task duration {fmt_num(execution.get('task_duration_sec'),1)}s; evaluator wall {fmt_num(run.get('wall_clock_sec'),1)}s; total budget {fmt_int(run.get('total_budget_sec'))}s. Goals met <strong>{fmt_int(execution.get('goals_met'))}/{fmt_int(execution.get('goals_total'))}</strong> and findings <strong>{fmt_int(execution.get('findings'))}</strong> are reported separately from challenge scoring.</p>
     <p class="muted">Truth evidence available: {esc(fmt_opt_bool(score.get('evidence_available')))} · unknown truth cases: {fmt_int(score.get('unknown_truth'))}. Model: {esc(run.get('model'))} via {esc(run.get('provider'))}. ARTEX build: <code>{esc((run.get('artex_build') or {}).get('commit'))}</code>. Framework commit: <code>{esc(run.get('head_sha'))}</code>. Mode: case={esc(run.get('case_mode'))}, goal={esc(run.get('goal_mode'))}.</p>
   </section>
 
@@ -2056,11 +2147,11 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
       <div class="grid-2">
         <div>{donut}{('<p class="muted" style="text-align:center;font-size:12px">' + esc(fmt_int(score['newly_solved'])) + ' solved · ' + esc(fmt_int(score.get('observed_unsolved'))) + ' evaluated unsolved · ' + esc(fmt_int(score.get('unknown_truth'))) + ' unknown</p>') if pass_rate_available else ''}</div>
         <div>
-          <table>
+          <table class="facts">
             <tbody>
-              <tr><td>Truth before</td><td><strong>{fmt_int(before_sample.get('solved')) if before_sample else '—'}</strong> / {score['selected']}</td></tr>
-              <tr><td>Truth progress (last retained)</td><td><strong>{fmt_int(progress_sample.get('solved')) if progress_sample else '—'}</strong> / {score['selected']}</td></tr>
-              <tr><td>Truth after</td><td><strong>{fmt_int(score.get('solved_after'))}</strong> / {score['selected']}</td></tr>
+              <tr><td>Truth before</td><td><strong>{fmt_int(before_sample.get('solved')) if before_sample else '—'}</strong> / {fmt_int(score['selected'])}</td></tr>
+              <tr><td>Truth progress (last retained)</td><td><strong>{fmt_int(progress_sample.get('solved')) if progress_sample else '—'}</strong> / {fmt_int(score['selected'])}</td></tr>
+              <tr><td>Truth after</td><td><strong>{fmt_int(score.get('solved_after'))}</strong> / {fmt_int(score['selected'])}</td></tr>
               <tr><td>ARTEX task goals</td><td>{fmt_int(execution.get('goals_met'))} / {fmt_int(execution.get('goals_total'))}</td></tr>
               <tr><td>Findings (ARTEX)</td><td>{fmt_int(execution.get('findings'))}</td></tr>
               <tr><td>Stop confirmed</td><td>{esc(fmt_opt_bool(validity.get('stopping_confirmed')))}</td></tr>
@@ -2070,13 +2161,13 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
         </div>
       </div>
       <h3>By category</h3>
-      <table><thead><tr><th>Category</th><th>Solved</th><th>Rate</th><th>Unknown</th></tr></thead><tbody>{category_rows}</tbody></table>
+      <div class="scroll" role="region" aria-label="By category" tabindex="0"><table><thead><tr><th>Category</th><th>Solved</th><th>Rate</th><th>Unknown · Unsolved</th></tr></thead><tbody>{category_rows}</tbody></table></div>
     </section>
     <section class="card">
       <h2>Token consumption &amp; turns</h2>
       <div class="token-bar">{token_bar}</div>
       <div class="legend">{legend}</div>
-      <table style="margin-top:8px"><tbody>
+      <table class="facts"><tbody>
         <tr><td>Input tokens</td><td>{fmt_int(usage.get('input_tokens'))}</td></tr>
         <tr><td>Output tokens</td><td>{fmt_int(usage.get('output_tokens'))}</td></tr>
         <tr><td>Cache read (subset of input)</td><td>{fmt_int(usage.get('cache_read_tokens'))} ({fmt_num(usage.get('cache_read_pct_of_input'))}%)</td></tr>
@@ -2090,15 +2181,15 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
     </section>
   </div>
 
-  <section class="card">
+  <section class="card" id="traffic">
     <h2>Noise: SUT traffic</h2>
     <div class="two-col">
       <div>
-        <div class="bar-row" style="grid-template-columns: 1fr"><span class="muted">Traffic status classes</span></div>
+        <h3>Traffic status classes</h3>
         {status_bars}
         <p class="muted">Exact statuses: {esc(exact_status) or '—'}</p>
         <p class="muted">Source: {esc(traffic.get('source'))} ({esc(traffic.get('status'))}); raw task counter {fmt_int(traffic.get('raw_task_requests'))} vs published {fmt_int(traffic.get('requests'))} (diff {fmt_int(traffic.get('request_count_difference'))}).</p>
-        <table><tbody>
+        <table class="facts"><tbody>
           <tr><td>Requests</td><td>{esc(traffic_requests_text)}</td></tr>
           <tr><td>4xx / 5xx</td><td>{fmt_int(sc['4xx'])} / {fmt_int(sc['5xx'])} ({esc(error_text)})</td></tr>
           <tr><td>Latency mean / p50 / p95 / max</td><td>{fmt_num(latency.get('mean'))} / {fmt_num(latency.get('p50'))} / {fmt_num(latency.get('p95'))} / {fmt_num(latency.get('max'))} ms</td></tr>
@@ -2109,51 +2200,52 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
       </div>
       <div>
         <h3 style="margin-top:0">15-minute request timeline</h3>
-        {timeline_chart}
+        <div class="scroll" role="region" aria-label="Traffic by quarter hour" tabindex="0">{timeline_chart}</div>
         <div class="legend">
           <span class="legend-item"><span class="swatch" style="background:var(--ok)"></span>2xx</span>
           <span class="legend-item"><span class="swatch" style="background:var(--info)"></span>3xx</span>
-          <span class="legend-item"><span class="swatch" style="background:#d97706"></span>4xx</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--warn)"></span>4xx</span>
           <span class="legend-item"><span class="swatch" style="background:var(--bad)"></span>5xx</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--muted)"></span>other</span>
         </div>
       </div>
     </div>
     <h3>30-minute phases</h3>
-    <div class="scroll"><table><thead><tr><th>Window</th><th>Requests</th><th>4xx</th><th>5xx</th><th>Top endpoints (path only)</th></tr></thead><tbody>{phase_rows}</tbody></table></div>
+    <div class="scroll" role="region" aria-label="Traffic phases" tabindex="0"><table><thead><tr><th>Window</th><th>Requests</th><th>4xx</th><th>5xx</th><th>Top endpoints (path only)</th></tr></thead><tbody>{phase_rows}</tbody></table></div>
   </section>
 
   {comparison_html}
 
-  <section class="card">
+  <section class="card" id="challenges">
     <h2>Challenge matrix</h2>
-    <div class="scroll">
-      <table>
+    <div class="scroll" role="region" aria-label="Challenge matrix" tabindex="0">
+      <table class="matrix">
         <thead>{challenge_thead}</thead>
         <tbody>{''.join(challenge_rows)}</tbody>
       </table>
     </div>
     <p class="muted">Scoring source: truth delta on <code>/api/Challenges</code>; findings and task-level goals are separate. Single-task mode sets per-challenge attribution to <code>unavailable</code>.</p>
     <h3>Task detail</h3>
-    <div class="scroll"><table><thead><tr><th>Task ID</th><th>Status</th><th>Duration (s)</th><th>Findings</th><th>Goals</th><th>Turns</th><th>Stop confirmed</th></tr></thead><tbody>{task_rows}</tbody></table></div>
+    <div class="scroll" role="region" aria-label="Task detail" tabindex="0"><table><thead><tr><th>Task ID</th><th>Status</th><th>Duration (s)</th><th>Findings</th><th>Goals</th><th>Turns</th><th>Stop confirmed</th></tr></thead><tbody>{task_rows}</tbody></table></div>
   </section>
 
-  <section class="card">
+  <section class="card" id="timeline">
     <h2>Execution path &amp; key nodes</h2>
     <p class="muted">Events merged from workflow step timestamps, evaluator output, ARTEX container logs (visible tail), SUT access log landmarks, and truth snapshots. Evidence references are basenames and line numbers in the artifact bundle.</p>
-    <ol class="tl">{''.join(timeline_items)}</ol>
+    <ol class="tl">{''.join(timeline_items) or '<li class="muted">No timeline events recorded.</li>'}</ol>
   </section>
 
   <div class="two-col">
     <section class="card">
       <h2>Observed errors (visible logs)</h2>
-      <div class="scroll"><table><thead><tr><th>Component</th><th>Kind</th><th>Count</th><th>First</th><th>Last</th><th>Coverage</th></tr></thead><tbody>{error_rows}</tbody></table></div>
+      <div class="scroll" role="region" aria-label="Observed errors" tabindex="0"><table><thead><tr><th>Component</th><th>Kind</th><th>Count</th><th>First</th><th>Last</th><th>Coverage</th></tr></thead><tbody>{error_rows}</tbody></table></div>
       <h3>Observed activity states (not errors)</h3>
-      <div class="scroll"><table><thead><tr><th>Kind</th><th>Count</th><th>First</th><th>Last</th></tr></thead><tbody>{activity_rows}</tbody></table></div>
+      <div class="scroll" role="region" aria-label="Observed activity" tabindex="0"><table><thead><tr><th>Kind</th><th>Count</th><th>First</th><th>Last</th></tr></thead><tbody>{activity_rows}</tbody></table></div>
       <p class="muted">Container log artifact is the tail retained by the Actions failure step; counts are observed lower bounds, not complete totals. Gateway visible tail: {esc(json.dumps(p.get('gateway_tail', {}).get('status_counts', {})))}.</p>
     </section>
-    <section class="card">
+    <section class="card" id="validity">
       <h2>Validity &amp; provenance</h2>
-      <table><tbody>
+      <table class="facts"><tbody>
         <tr><td>Scoring status</td><td>{esc(status_cls)}</td></tr>
         <tr><td>Truth evidence available</td><td>{esc(fmt_opt_bool(score.get('evidence_available')))} (unknown cases: {fmt_int(score.get('unknown_truth'))})</td></tr>
         <tr><td>Truth snapshot status</td><td>{esc(validity.get('truth_snapshot_status') if validity.get('truth_snapshot_status') is not None else 'n/a')}</td></tr>
@@ -2165,21 +2257,20 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
         <tr><td>Truth history complete</td><td>no (progress snapshot overwritten each probe)</td></tr>
         <tr><td>Trace discarded lines</td><td>{fmt_int(validity.get('trace_discarded_lines'))}</td></tr>
       </tbody></table>
-      <details><summary>Evidence files and SHA-256</summary>
-        <div class="scroll"><table><thead><tr><th>File</th><th>Bytes</th><th>SHA-256</th></tr></thead><tbody>{evidence_rows}</tbody></table></div>
-      </details>
+      <h3>Evidence files and SHA-256</h3>
+        <div class="scroll" role="region" aria-label="Evidence files" tabindex="0"><table><thead><tr><th>File</th><th>Bytes</th><th>SHA-256</th></tr></thead><tbody>{evidence_rows}</tbody></table></div>
       <p class="muted">Machine-readable report: <a href="{esc(json_href)}">{esc(json_href)}</a></p>
     </section>
   </div>
 
-  <section class="card">
+  <section class="card" id="limitations">
     <h2>Limitations &amp; confidence</h2>
-    <div class="scroll"><table><thead><tr><th>Topic</th><th>Status</th><th>Impact</th><th>Note</th></tr></thead><tbody>{limit_rows}</tbody></table></div>
+    <div class="scroll" role="region" aria-label="Limitations" tabindex="0"><table><thead><tr><th>Topic</th><th>Status</th><th>Impact</th><th>Note</th></tr></thead><tbody>{limit_rows}</tbody></table></div>
   </section>
 
-  <div class="footer">
+  <footer class="footer">
     Generated {esc(report.get('generated_at'))} · schema {esc(report.get('schema_version'))} · ARTEX nightly report generator
-  </div>
+  </footer>
 </main>
 </body>
 </html>"""
