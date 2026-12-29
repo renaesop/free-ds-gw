@@ -241,7 +241,8 @@ def meta_safe(meta_path: pathlib.Path) -> dict[str, Any]:
     out["event"] = raw.get("event") if isinstance(raw.get("event"), str) and SAFE_ENUM_RE.fullmatch(raw.get("event")) else None
     out["framework_sha"] = safe_hash_or_none(raw.get("framework_sha") or raw.get("head_sha"), SAFE_SHA_RE)
     out["artex_sha"] = safe_hash_or_none(raw.get("artex_sha"), SAFE_SHA_RE)
-    out["started_at"] = norm_timestamp(raw.get("started_at"))
+    out["started_at"] = norm_timestamp(raw.get("started_at") or raw.get("job_started_at"))
+    out["exit_code"] = norm_int(raw.get("exit_code") if raw.get("exit_code") is not None else raw.get("evaluator_exit_code"), 0, 255)
     out["task_timeout_sec"] = norm_int(raw.get("task_timeout_sec"), 60, 10800)
     out["case_timeout_sec"] = norm_int(raw.get("case_timeout_sec"), 60, 3600)
     out["total_budget_sec"] = norm_int(raw.get("total_budget_sec"), 60, 20000)
@@ -765,6 +766,10 @@ def project_run_dir(
     expected_run_id: str | None,
     failure_reason: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    if exit_code is None:
+        meta_exit = meta.get("exit_code")
+        if isinstance(meta_exit, int) and not isinstance(meta_exit, bool):
+            exit_code = meta_exit
     results_files = sorted(
         p for p in run_dir.glob("*-results.json") if p.is_file() and not p.name.startswith("latest")
     ) if run_dir.is_dir() else []
