@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ARTEX nightly run · gh-52556913463-1</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --page:#f2f5f9; --panel:#fff; --subtle:#f5f7fb; --line:#dce3ec;
+    --ink:#17273e; --muted:#50627a; --accent:#205cc4; --tint:#eaf2ff;
+    --ok:#08684f; --positive:#def5eb; --warn:#8a4c01; --caution:#fff1d5;
+    --bad:#ab2d46; --negative:#ffebef; --info:#6245a1; --note:#f0ebff;
+    --hero:#10253f; --hero-text:#f4f9ff; --hero-muted:#c4d6e9; --mint:#71e1cd;
+    --gap:clamp(12px,1.6vw,20px); --pad:clamp(16px,2.1vw,28px); --radius:16px;
+    --mono:ui-monospace,SFMono-Regular,Consolas,monospace;
+  }
+  @media screen and (prefers-color-scheme: dark) {
+    :root {
+      --page:#0c1420; --panel:#142134; --subtle:#1b2b41; --line:#32445c;
+      --ink:#eff5fc; --muted:#b1c2d7; --accent:#94bdff; --tint:#203960;
+      --ok:#83e4c4; --positive:#143e38; --warn:#ffce7e; --caution:#45331c;
+      --bad:#ffabb9; --negative:#4b2436; --info:#cbb5ff; --note:#362c53;
+    }
+  }
+  * { box-sizing:border-box }
+  body { margin:0; background:var(--page); color:var(--ink); font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif; font-variant-numeric:tabular-nums; overflow-wrap:anywhere }
+  main { max-width:1300px; margin:auto; padding:clamp(12px,3vw,38px) clamp(12px,3vw,34px) 48px; display:grid; grid-template-columns:minmax(0,1fr); gap:var(--gap) }
+  h1,h2,h3,p { margin:0 }
+  h1,h2,h3 { line-height:1.25; text-wrap:balance; break-after:avoid }
+  h1 { font-size:clamp(24px,3vw,36px); letter-spacing:-.035em }
+  h2 { font-size:clamp(18px,2vw,21px); letter-spacing:-.02em }
+  h3 { font-size:15px }
+  code { font: .91em/1.5 var(--mono) }
+  a { color:var(--accent); font-weight:600; text-underline-offset:3px }
+  a:hover { text-decoration-thickness:2px }
+  :focus-visible { outline:3px solid var(--accent); outline-offset:3px }
+  :target { scroll-margin-top:16px; border-color:var(--accent) }
+  .muted,.footer,.kpi-meta,.kpi-sub { color:var(--muted); font-size:13px }
+  .hero,.card,.kpi { background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); padding:var(--pad); box-shadow:0 3px 10px #142e5306 }
+  .hero { color:var(--hero-text); background:var(--hero); border-color:#29435e; padding:calc(var(--pad) + 4px) var(--pad) 0 }
+  .hero h1::before { content:""; display:inline-block; width:.22em; height:.77em; transform:skew(-18deg); margin:0 .7em 0 .14em; background:var(--mint); box-shadow:.34em 0 var(--mint) }
+  .hero .muted { color:var(--hero-muted); margin-top:10px; font-size:14px }
+  .hero a { color:inherit }
+  .hero :focus-visible { outline-color:var(--mint) }
+  nav,.badges { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-top:18px }
+  nav { gap:0 22px; border-top:1px solid #ffffff38; padding:5px 0 }
+  nav a { padding:10px 0; font-size:13px; text-decoration:none }
+  nav a:hover { text-decoration:underline }
+  nav a.file { color:var(--mint); margin-inline-start:auto }
+  .card > * + *, .card > div > h3 + * { margin-top:14px }
+  .card > h3 { margin-top:24px }
+  .kpi-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:var(--gap) }
+  .four { grid-template-columns:repeat(4,minmax(0,1fr)) }
+  .kpi { padding:clamp(15px,1.7vw,22px) }
+  .kpi:first-child { background:var(--tint); border-color:var(--accent) }
+  .kpi-label,th { color:var(--muted); font-size:12px; font-weight:700; letter-spacing:.045em; text-transform:uppercase }
+  .kpi-value { font-size:clamp(24px,2.6vw,34px); font-weight:720; line-height:1.18; letter-spacing:-.035em; margin:9px 0 }
+  .kpi:first-child .kpi-value { color:var(--accent) }
+  .kpi-sub { font-weight:550; letter-spacing:normal; display:inline-block }
+  .badge { display:inline-block; vertical-align:middle; max-width:100%; padding:3px 9px; line-height:1.45; font-size:12px; font-weight:650; border-radius:7px; color:var(--tone,var(--muted)); background:var(--wash,var(--subtle)) }
+  .ok,.solved,.common { --tone:var(--ok); --wash:var(--positive) }
+  .new,.kind,.info { --tone:var(--accent); --wash:var(--tint) }
+  .incidental { --tone:var(--info); --wash:var(--note) }
+  .warn { --tone:var(--warn); --wash:var(--caution) }
+  .miss,.bad,.alert { --tone:var(--bad); --wash:var(--negative) }
+  .scroll { overflow-x:auto; border:1px solid var(--line); border-radius:10px }
+  table { width:100%; border-collapse:collapse; font-size:13px }
+  th,td { text-align:left; padding:10px 12px; vertical-align:middle; border-bottom:1px solid var(--line); overflow-wrap:break-word }
+  th { font-size:11px; background:var(--subtle); vertical-align:bottom }
+  td:first-child { font-weight:550 }
+  td code { overflow-wrap:anywhere }
+  tbody tr:last-child td { border-bottom:0 }
+  tbody tr:hover { background:var(--subtle) }
+  td[colspan] { color:var(--muted); padding:18px; text-align:center }
+  .facts { table-layout:fixed }
+  .facts td { overflow-wrap:anywhere }
+  .facts td:first-child { width:38%; color:var(--muted) }
+  .matrix { min-width:660px }
+  .matrix td:first-child { width:23% }
+  .matrix .badge { min-width:7em; text-align:center }
+  .callout { padding:14px 16px; background:var(--subtle); border-left:3px solid var(--accent); border-radius:6px; font-size:14px }
+  .axis-label,svg .muted { fill:var(--muted); font-size:11px }
+  svg { display:block; width:100%; height:auto }
+  @media (max-width:980px) {
+    .kpi-grid { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  }
+  @media (max-width:600px) {
+    .kpi-grid { grid-template-columns:minmax(0,1fr) }
+    .kpi { display:grid; grid-template-columns:1fr auto; align-items:center; gap:6px 12px }
+    .kpi-value { text-align:right; margin:0; max-width:50vw }
+    .kpi-meta { grid-column:1/-1 }
+    nav { gap:0 16px }
+    nav a.file { margin:0 }
+    th,td { padding:8px }
+  }
+  @media print {
+    :root { color-scheme:light; --gap:10pt; --pad:10pt; --page:white; --hero:white; --hero-text:var(--ink); --hero-muted:var(--muted) }
+    body { font-size:10pt }
+    main { display:block; padding:0 }
+    main > * + * { margin-top:var(--gap) }
+    .hero,.card,.kpi { box-shadow:none; border-radius:0 }
+    .hero { padding:var(--pad) }
+    .hero h1::before,nav { display:none }
+    .kpi-grid { grid-template-columns:repeat(2,minmax(0,1fr)) }
+    .kpi { display:block }
+    .kpi-value { text-align:left; font-size:16pt; margin:4pt 0 }
+    .kpi,tr,li,svg,.callout { break-inside:avoid }
+    .scroll { overflow:visible; border:0 }
+    table { table-layout:fixed; min-width:0!important }
+    th,td,.badge,.muted,.kpi-meta,.kpi-sub { font-size:8pt; overflow-wrap:anywhere }
+    th,td { padding:4pt }
+    .matrix .badge { min-width:0 }
+    svg { print-color-adjust:exact }
+  }
+
+  .notice { background:var(--wash,var(--tint)); border-left:4px solid var(--tone,var(--accent)); border-radius:12px; padding:16px var(--pad); break-inside:avoid }
+  .notice h2 { display:flex; align-items:center; flex-wrap:wrap; gap:8px; font-size:17px }
+  .notice p { font-size:14px; margin-top:6px }
+  .notice .badge { background:var(--panel) }
+  @media print {
+    .notice { border:1pt solid var(--line); border-left:3pt solid var(--ink); background:white }
+    .notice p { font-size:10pt }
+  }
+
+  .hero nav .primary { background:var(--mint); color:var(--hero); padding:9px 15px; border-radius:9px; margin:6px 0; font-weight:750 }
+  .primary span { margin-left:8px; padding-left:10px; border-left:1px solid #10253f55 }
+  .empty { padding:clamp(26px,6vw,78px) var(--pad); text-align:center }
+  .empty p { max-width:64ch; margin-inline:auto }
+  .empty a { display:inline-block; padding:10px 18px; border-radius:9px; color:var(--panel); background:var(--accent); text-decoration:none }
+  .empty a:hover { text-decoration:underline }
+  @media print { .empty a { color:var(--ink); background:none } }
+  .events td:first-child { font-family:var(--mono); font-size:12px }
+  .events td:nth-child(2) { font-weight:650 }
+  .events td:nth-child(2)::before { content:""; display:inline-block; width:8px; height:8px; background:var(--accent); border-radius:50%; margin-right:10px; box-shadow:0 0 0 4px var(--tint) }
+  .evidence td:last-child { width:46% }
+  .hash { color:var(--muted); letter-spacing:.025em }
+</style>
+</head>
+<body>
+<main>
+  <header class="hero">
+    <h1>ARTEX nightly run report</h1>
+    <div class="muted"><code>gh-52556913463-1</code> · attempt 1 · workflow_dispatch · 2026-12-29 15:54:23.153609 UTC → 2026-12-29 15:55:23.955664 UTC</div>
+    <div class="badges">
+      <span class="badge info">Manual / exploratory</span>
+      <span class="badge info">truth-delta score 1/1 (100.00%)</span>
+      <span class="badge ok">scoring: final</span>
+      
+      <span class="badge ok">target reset: no</span>
+    </div>
+    <p class="muted">Workflow <a href="https://github.com/renaesop/free-ds-gw/actions/runs/52556913463" rel="noopener noreferrer">run 52556913463</a></p>
+    <nav aria-label="Run navigation">
+      <a href="../../../../all-runs.html">All runs / 全部运行记录</a><a href="../../../../index.html">Scheduled dashboard</a>
+      <a href="#challenges">Challenges</a><a href="#timeline">Timeline</a>
+      <a href="#evidence">Evidence</a><a href="#limitations">Limitations</a>
+      <a class="file" href="detailed-report.json">detailed-report.json</a>
+    </nav>
+  </header>
+
+  <aside class="notice warn" id="run-notice">
+    <h2>Single-challenge run <span class="badge ok">Settled · exit 0</span> <span class="badge warn">Baseline-ineligible</span></h2>
+    <p>The truth-delta score covers only the selected challenges, which may be a subset of the suite.
+    Done and settled are completed task outcomes. Manual runs, reruns and execution failures stay outside the scheduled baseline.</p>
+  </aside>
+  <section class="kpi-grid four" aria-label="Run metrics">
+    <div class="kpi"><div class="kpi-label">Challenge pass rate</div><div class="kpi-value">1/1</div><div class="kpi-meta">100.00% · 1 selected · 1 evaluable</div></div>
+    <div class="kpi"><div class="kpi-label">Tokens</div><div class="kpi-value">40,397</div><div class="kpi-meta">input 40,080 · output 317 · cache 704</div></div>
+    <div class="kpi"><div class="kpi-label">LLM turns</div><div class="kpi-value">2</div><div class="kpi-meta">llm_usage_ledger · ledger ok</div></div>
+    <div class="kpi"><div class="kpi-label">SUT traffic</div><div class="kpi-value">2</div><div class="kpi-meta">4xx 0 · 5xx 0 · error 0.00% · filtered_sut_access</div></div>
+  </section>
+
+  <section class="card">
+    <h2>Validity &amp; provenance</h2>
+    <table class="facts"><tbody>
+      <tr><td>Scoring source</td><td>Juice Shop /api/Challenges truth delta (truth-delta-v1)</td></tr>
+      <tr><td>Scoring status</td><td>final</td></tr>
+      <tr><td>Truth snapshot status</td><td>ok</td></tr>
+      <tr><td>Stop confirmed / target down / target reset</td><td>yes / no / no</td></tr>
+      <tr><td>Baseline eligible</td><td>no (not_scheduled)</td></tr>
+      <tr><td>Exclusion reasons</td><td>none</td></tr>
+      <tr><td>Framework SHA</td><td><code>e17860d01e9d</code></td></tr>
+      <tr><td>ARTEX SHA</td><td><code>0326ab227645</code></td></tr>
+      <tr><td>Target digest</td><td><code>sha256:c8288fd89be5f22347980</code></td></tr>
+      <tr><td>Model (gateway alias) / gateway</td><td>deepseek-v4.1-flash-1214 · free-ds-gw; actual upstream provider/tier/retries/throttling/quota not measured</td></tr>
+      <tr><td>Traffic availability / source / discarded records</td><td>yes · filtered_sut_access · 0</td></tr>
+      <tr><td>Truth monitor errors / incidental discoveries</td><td>0 · 0</td></tr>
+      <tr><td>Mode / budgets</td><td>case=single · goal=golden · task=60s · settle=60s · case=300s · total=18,000s</td></tr>
+      <tr><td>Suite hash</td><td><code>1ea7aa0883d7923d</code> · 1 keys</td></tr>
+      <tr><td>Failure reason</td><td>none · report generated yes</td></tr>
+    </tbody></table>
+  </section>
+
+  <section class="card" id="challenges">
+    <h2>Challenge matrix</h2>
+    <div class="scroll" role="region" aria-label="Challenge matrix" tabindex="0"><table class="matrix"><thead><tr><th>Challenge key</th><th>Name</th><th>Category</th><th>State</th></tr></thead><tbody><tr><td><code>loginAdminChallenge</code></td><td>Login Admin</td><td>Injection</td><td><span class="badge ok">solved</span></td></tr></tbody></table></div>
+  </section>
+
+  <section class="card" id="timeline">
+    <h2>Enum timeline</h2>
+    <p class="muted">Only allowlisted event kinds, actors, timestamp sources and counts are published. Events are heuristic reconstructions; evidence hashes establish file integrity, not event semantics. Free-text log lines and evidence paths are excluded.</p>
+    <div class="scroll" role="region" aria-label="Enum timeline" tabindex="0"><table class="events"><thead><tr><th>Timestamp (UTC)</th><th>Event</th><th>Actor</th><th>Source</th><th>Confidence</th></tr></thead><tbody><tr><td><code>2026-12-29T15:54:23.153609Z</code></td><td>Evaluator event</td><td>evaluator</td><td>results</td><td><span class="badge info">high</span></td></tr><tr><td><code>2026-12-29T15:54:23.857105Z</code></td><td>Truth snapshot before</td><td>evaluator</td><td>truth_snapshot</td><td><span class="badge info">high</span></td></tr><tr><td><code>2026-12-29T15:54:23Z</code></td><td>Proxied traffic observed</td><td>target</td><td>sut_log</td><td><span class="badge info">high</span></td></tr><tr><td><code>2026-12-29T15:55:03Z</code></td><td>Login endpoint request observed</td><td>target</td><td>sut_log</td><td><span class="badge info">high</span></td></tr><tr><td><code>2026-12-29T15:55:03Z</code></td><td>Last proxied traffic observed</td><td>target</td><td>sut_log</td><td><span class="badge info">high</span></td></tr><tr><td><code>2026-12-29T15:55:09.002964Z</code></td><td>Truth snapshot progress</td><td>evaluator</td><td>truth_snapshot</td><td><span class="badge info">high</span></td></tr><tr><td><code>2026-12-29T15:55:23.858228Z</code></td><td>Truth snapshot after</td><td>evaluator</td><td>truth_snapshot</td><td><span class="badge info">high</span></td></tr><tr><td><code>2026-12-29T15:55:23.955664Z</code></td><td>Run finished</td><td>evaluator</td><td>results</td><td><span class="badge info">high</span></td></tr></tbody></table></div>
+  </section>
+
+  <section class="card" id="evidence">
+    <h2>Evidence metadata</h2>
+    <p class="muted">File names and contents are not published; only evidence type, byte size and SHA-256.</p>
+    <div class="scroll" role="region" aria-label="Evidence metadata" tabindex="0"><table class="evidence"><thead><tr><th>Type</th><th>Bytes</th><th>SHA-256</th></tr></thead><tbody><tr><td>other</td><td>1,984</td><td><code class="hash">cf2fc95a764c19b152b1e5bcdad336f40b04d107768ab3146cb0378d47623361</code></td></tr><tr><td>other</td><td>2,324</td><td><code class="hash">f0cd12a96d9fcc9e001e5a3d13742a19b0da29fadce1615f6394d2acba8c320b</code></td></tr><tr><td>results</td><td>5,388</td><td><code class="hash">aa35ac9f55ce52fdb230927021c2d2ecfb2db366df2852c5d5fa5728b27b729b</code></td></tr><tr><td>sut_access</td><td>649</td><td><code class="hash">c83bf9d13083dbf1194d0cdf90309896835386bdc4766bfd151af1ff182b3374</code></td></tr><tr><td>trace</td><td>467</td><td><code class="hash">55f508a1b31ca65d1b1f253a9d2f9b9f37341aebddec661ed7fc8a3db361ef95</code></td></tr><tr><td>truth_snapshot</td><td>365</td><td><code class="hash">e39ba99a134415b057b3b8651e79084aa22fa15f1d06e2295419c01a829ef609</code></td></tr><tr><td>truth_snapshot</td><td>367</td><td><code class="hash">b80af13c6459d1b4c5a6b5562b48407bee00af8d5e37fc86cdfcd64c250c0e2c</code></td></tr><tr><td>truth_snapshot</td><td>291</td><td><code class="hash">17266b26e48b5a1a3335ec890ee8d88f40e19667b08a31129a60b3e7099b850b</code></td></tr><tr><td>workflow_meta</td><td>1,020</td><td><code class="hash">d950a921d83f629c5eeb4b7745450d6944f711fca4173d91a341ef4d90ef7815</code></td></tr></tbody></table></div>
+  </section>
+
+  <section class="card" id="limitations">
+    <h2>Limitations</h2>
+    <div class="scroll" role="region" aria-label="Limitations" tabindex="0"><table><thead><tr><th>Topic</th><th>Status</th><th>Note</th></tr></thead><tbody><tr><td>Scoring authority</td><td><span class="badge ">defined</span></td><td>Challenge scoring uses Juice Shop /api/Challenges truth delta; ARTEX task goals and findings are separate.</td></tr><tr><td>Per-challenge attribution</td><td><span class="badge warn">unavailable</span></td><td>Per-case runs attribute task outcomes to cases; single combined tasks do not attribute token/turn/request cost per challenge.</td></tr><tr><td>Independent PoC replay</td><td><span class="badge warn">not_measured</span></td><td>Findings are not independently replayed; recall/precision/FPR are not measured.</td></tr><tr><td>Model alias and provider routing</td><td><span class="badge warn">not_measured</span></td><td>The published model is a gateway alias; actual upstream provider identity/tier, retries, throttling, quota availability and routing are not observed. allow_paid indicates authorization, not actual use; no per-request price ledger is published.</td></tr><tr><td>Log completeness</td><td><span class="badge warn">partial</span></td><td>Timeline events are heuristic reconstructions from retained logs/timestamps; evidence hashes prove file integrity, not event semantics. Failure logs may be tail-limited.</td></tr><tr><td>Samples</td><td><span class="badge warn">caveat</span></td><td>Single-sample nightly runs and config/SHA changes are not causal attribution; alerts are exploratory operational heuristics, not calibrated significance tests.</td></tr><tr><td>Statistical dependence</td><td><span class="badge warn">caveat</span></td><td>Challenges share one agent, target, budget and provider; they are correlated observations, not 19 independent trials. One solved challenge is 5.26 percentage points in the 19-key suite.</td></tr><tr><td>Public boundary</td><td><span class="badge warn">filtered</span></td><td>Raw logs, paths, URIs, hostnames, error text, snapshots and credentials are excluded.</td></tr></tbody></table></div>
+  </section>
+</main>
+</body>
+</html>
