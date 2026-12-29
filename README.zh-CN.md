@@ -79,18 +79,20 @@ GitHub Actions 工作流 `.github/workflows/artex-nightly.yml` 每日北京时�
 
 [公开报告与历史仪表盘](https://renaesop.github.io/free-ds-gw/) · [公开安全运行历史](https://github.com/renaesop/free-ds-gw/tree/reports) · [报告指标与方法说明](nightly/README.md)
 
-最近两轮完整 19 题 Juice Shop 评测（以 Juice Shop `/api/Challenges` truth delta 计分；ARTEX task goal 与 findings 单独统计。两次均为单样本，预算和 evaluator 提交不同，差异仅作描述性对比）：
+两个报告页面都在[旧版历史结果（不纳入基线）](https://renaesop.github.io/free-ds-gw/#legacy-results)中单独展示以下两次 Juice Shop 完整 19 题评测。两次运行的预算和评测器版本不同。得分按 `/api/Challenges` 的真值变化计算，任务目标和发现数单独统计。
 
 | 运行 | 触发方式 / 预算 | 解题数 | 通过率 | LLM 轮次 | 输入 / 输出 / 缓存 token | 墙钟耗时 | 结果 |
 | --- | --- | ---: | ---: | ---: | --- | ---: | --- |
 | [Actions #52445481894](https://github.com/renaesop/free-ds-gw/actions/runs/52445481894) | 手动 / 2 小时 | 17 / 19 | 89.47% | 1,258 | 78,399,696 / 473,076 / 72,008,768 | 7,231.26 秒 | 超时退出（exit 4），评分 `final`，停止已确认；未通过 `noSqlCommandChallenge`、`ssrfChallenge`；SUT 1,110 次请求，4xx+5xx 40.99% |
 | [Actions #52424870507](https://github.com/renaesop/free-ds-gw/actions/runs/52424870507) | 定时 / 1 小时 | 11 / 19 | 57.89% | 456 | 25,957,844 / 181,326 / 23,774,400 | 3,327.87 秒 | 正常完成，评分 `final`，任务目标 1/1；SUT 468 次请求，4xx+5xx 33.12% |
 
-[夜间评测首页](https://renaesop.github.io/free-ds-gw/)只展示定时运行的首次尝试。[全部运行记录](https://renaesop.github.io/free-ds-gw/all-runs.html)还包括手动运行和重跑。手动验证可能只覆盖部分题目。
+[夜间评测首页](https://renaesop.github.io/free-ds-gw/)只统计定时运行的首次尝试。[全部运行记录](https://renaesop.github.io/free-ds-gw/all-runs.html)还包括手动运行和重跑。手动验证可能只覆盖部分题目。
+
+这两次历史评测早于现行的逐题证据、不可变快照和样本 ID 要求，已有证据无法按现行协议重新生成有效得分。原始得分仅供参考，不参与基线、趋势、告警阈值或运行间比较，也不计入 `history.json`。
 
 **单任务超时和总预算默认都是 5 小时。** 任务运行到 4.5 小时仍未结束时，评测器先抓取真值快照，再请求停止。快照有效且确认停止后，任务记为 `settled`，与自然完成的 `done` 一样算执行成功。清理期间新解出的题不计分。抓取快照或确认停止失败时，任务记为 `timeout`，返回 4。手动做一分钟烟雾测试时，将 `task_timeout_sec` 和 `force_settle_sec` 都设为 `60`。
 
-**解题得分与执行状态分开记录。** 正常结算默认返回 0，即使还有题目未解。启用 `fail_on_unsolved` 后，未全部解出会返回 3。定时运行的首次尝试在证据有效、评分为 `final`、元数据完整且监控正常时可纳入基线。旧版烟雾测试仍保留 `1/1` 的最终得分和 60 秒超时记录（exit 4），不纳入基线。上表的完整题集评测早于逐题快照协议，也未纳入基线。
+**解题得分与执行状态分开记录。** 正常结算默认返回 0，即使还有题目未解。启用 `fail_on_unsolved` 后，未全部解出会返回 3。定时运行的首次尝试在证据有效、评分为 `final`、元数据完整且监控正常时可纳入基线。旧版烟雾测试仍保留 `1/1` 的最终得分和 60 秒超时记录（exit 4），不纳入基线。
 
 本原型只实现了 [ARTEX #1301](https://github.com/BaaRai/ARTEX/issues/1301) 所提回归评测系统的一部分，建议该议题保持开放。
 

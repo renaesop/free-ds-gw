@@ -230,12 +230,23 @@ orphan `reports` branch with GitHub Pages (Actions deployment mode):
   `detailed-report.json` — public per-run detail: metrics, challenge states,
   enum timeline events, evidence type/size/SHA-256, and a validated public
   Actions run link.
-- Pages builds the [nightly dashboard](https://renaesop.github.io/free-ds-gw/)
-  (`index.html`) from scheduled first attempts only. [All runs](https://renaesop.github.io/free-ds-gw/all-runs.html),
+- The [nightly dashboard](https://renaesop.github.io/free-ds-gw/) (`index.html`)
+  computes statistics from scheduled first attempts only. [All runs](https://renaesop.github.io/free-ds-gw/all-runs.html),
   `history.json` and `history/YYYY.json` include manual attempts and reruns.
   Before the first nightly archive, the dashboard summarizes the archive and
   links to All runs. Pages adds navigation and notices to older run pages
   without changing the archived HTML or per-run JSON.
+
+**[Legacy historical results (not baseline)](https://renaesop.github.io/free-ds-gw/#legacy-results)**
+appears separately on both pages, even before the first scheduled archive.
+The manual 2h run scored 17/19 despite a timeout (exit 4, workflow failure).
+The scheduled 1h run scored 11/19 and completed (exit 0, workflow success).
+Both scores were final under the earlier truth-delta protocol. The runs predate
+the current requirements for per-case evidence, immutable snapshots and sample
+IDs, so their evidence cannot yield valid scores under the current protocol.
+The site builder validates [legacy_results.json](legacy_results.json) for HTML
+display only. These observations have no per-run pages and are excluded from
+baselines, trends, alert thresholds, comparisons and all history JSON files.
 
 **Truth-delta score and execution status are independent.** The score counts
 newly solved challenges among the selected keys. Manual validation runs may

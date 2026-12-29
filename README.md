@@ -88,18 +88,20 @@ Actions retains evaluation artifacts for 30 days, including JSON and Markdown re
 
 [Live public report dashboard](https://renaesop.github.io/free-ds-gw/) · [Public-safe run history](https://github.com/renaesop/free-ds-gw/tree/reports) · [Report methodology](nightly/README.md)
 
-Latest full 19-challenge Juice Shop runs (truth-delta scoring from `/api/Challenges`, task goals and findings reported separately; single samples with different budgets and evaluator commits, so comparisons are descriptive only):
+The [Legacy historical results (not baseline)](https://renaesop.github.io/free-ds-gw/#legacy-results) section on both report pages shows these two full 19-challenge Juice Shop runs. They used different budgets and evaluator commits. Scores count newly solved challenges reported by `/api/Challenges`. Task goals and findings are recorded separately.
 
 | Run | Trigger / budget | Solved | Pass rate | LLM turns | Input / output / cache tokens | Wall time | Outcome |
 | --- | --- | ---: | ---: | ---: | --- | ---: | --- |
 | [Actions #52445481894](https://github.com/renaesop/free-ds-gw/actions/runs/52445481894) | manual / 2h | 17 / 19 | 89.47% | 1,258 | 78,399,696 / 473,076 / 72,008,768 | 7,231.26 s | timeout (exit 4), scoring `final`, stop confirmed; unresolved `noSqlCommandChallenge`, `ssrfChallenge`; SUT 1,110 requests, 40.99% 4xx+5xx |
 | [Actions #52424870507](https://github.com/renaesop/free-ds-gw/actions/runs/52424870507) | schedule / 1h | 11 / 19 | 57.89% | 456 | 25,957,844 / 181,326 / 23,774,400 | 3,327.87 s | done, scoring `final`, task goals 1/1; SUT 468 requests, 33.12% 4xx+5xx |
 
-The [nightly dashboard](https://renaesop.github.io/free-ds-gw/) shows only first attempts of scheduled runs. [All runs](https://renaesop.github.io/free-ds-gw/all-runs.html) also includes manual runs and retries. Manual validation may cover only part of the suite.
+The [nightly dashboard](https://renaesop.github.io/free-ds-gw/) computes statistics from scheduled first attempts only. [All runs](https://renaesop.github.io/free-ds-gw/all-runs.html) also includes manual runs and retries. Manual validation may cover only part of the suite.
+
+The two historical runs predate the current requirements for per-case evidence, immutable snapshots and sample IDs. Their original scores cannot be validated under that protocol. They provide context only and are excluded from baselines, trends, alert thresholds, comparisons and `history.json`.
 
 **The single-task timeout and total budget default to 5 hours.** At 4.5 hours the evaluator snapshots truth before stopping an active task. A confirmed stop with a valid snapshot counts as `settled`, a successful completion like `done`. Later solves do not count. If either step fails, the task times out (exit 4). For a one-minute manual check, set both `task_timeout_sec` and `force_settle_sec` to `60`.
 
-**Score and execution are independent.** A clean settlement normally exits 0 even with unsolved challenges. Enabling `fail_on_unsolved` makes a missed threshold exit 3. Healthy scheduled first attempts with complete metadata and final evidence can enter the baseline. The older archived smoke tests retain their `1/1` final scores and 60-second timeouts (exit 4). They remain outside the baseline, as do the full-suite runs above that predate per-case snapshots.
+**Score and execution are independent.** A clean settlement normally exits 0 even with unsolved challenges. Enabling `fail_on_unsolved` makes a missed threshold exit 3. Healthy scheduled first attempts with complete metadata and final evidence can enter the baseline. The older archived smoke tests retain their `1/1` final scores and 60-second timeouts (exit 4). They remain outside the baseline.
 
 This prototype covers only part of the regression system proposed in [ARTEX #1301](https://github.com/BaaRai/ARTEX/issues/1301). The issue should remain open.
 

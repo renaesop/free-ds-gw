@@ -1106,7 +1106,6 @@ PUBLIC_CSS = getattr(detailed_report, "REPORT_CSS", "") + NOTICE_CSS + """
   .primary span { margin-left:8px; padding-left:10px; border-left:1px solid #10253f55 }
   .empty { padding:clamp(26px,6vw,78px) var(--pad); text-align:center }
   .empty p { max-width:64ch; margin-inline:auto }
-  .hero.intro { padding-bottom:var(--pad) }
   .empty a { display:inline-block; padding:10px 18px; border-radius:9px; color:var(--panel); background:var(--accent); text-decoration:none }
   .empty a:hover { text-decoration:underline }
   @media print { .empty a { color:var(--ink); background:none } }
@@ -1119,6 +1118,19 @@ PUBLIC_CSS = getattr(detailed_report, "REPORT_CSS", "") + NOTICE_CSS + """
 
 
 HISTORY_CSS = """
+  .legacy { border-left:4px solid var(--warn); background:var(--caution) }
+  .legacy h2 { display:flex; flex-wrap:wrap; align-items:center; gap:10px }
+  .legacy h2 .badge { background:var(--panel); letter-spacing:normal }
+  .legacy-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--gap) }
+  .legacy article { background:var(--panel); padding:16px; border-radius:10px; font-size:14px; break-inside:avoid }
+  .legacy article p { margin-top:8px }
+  .legacy article strong { font-size:18px }
+  @media screen and (max-width:820px) { .legacy-grid { grid-template-columns:minmax(0,1fr) } }
+  @media print {
+    .legacy { background:white; border-left-color:var(--ink) }
+    .legacy-grid { display:block }
+    .legacy article { font-size:9pt; border-top:1pt solid var(--line); border-radius:0; padding:8pt 0 }
+  }
   .trend-grid,.counts { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px }
   .trend-card,.counts dl { padding:16px; border:1px solid var(--line); border-radius:12px; break-inside:avoid }
   .trend { margin:12px 0 }
@@ -2238,6 +2250,80 @@ def render_history(runs: list[dict[str, Any]], *, archive: bool) -> str:
 SOURCES = """<footer class="footer">Sources: <a href="history.json">history.json</a> (all archived runs) · per-run <code>detailed-report.json</code> and <code>index.html</code>. Model names are configured gateway aliases; upstream provider routing, retries, throttling and quota are not measured. Raw artifacts/logs are not published; public links point only to validated Actions run URLs.</footer>"""
 
 
+def load_legacy_results() -> list[dict[str, Any]]:
+    """Read only the reviewed, display-only data beside this script."""
+    rows = safe_json_load(SCRIPT_DIR / "legacy_results.json", max_bytes=16_384)
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("expected legacy results list")
+    counts = {"workflow_run_id", "task_timeout_sec", "solved", "selected", "exit_code",
+              "turns", "input_tokens", "output_tokens", "cache_read_tokens"}
+    fields = counts | {"event", "started_at", "finished_at", "scoring_status",
+                       "task_status", "workflow_conclusion", "wall_clock_sec"}
+    goals = {"goals_met", "goals_total", "findings"}
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict) or row.keys() not in (fields | {"unresolved"}, fields | goals):
+            raise ValueError("invalid legacy fields")
+        for key in counts | (goals & row.keys()):
+            if type(row[key]) is not int or not 0 <= row[key] <= 10**15:
+                raise ValueError("invalid legacy count")
+        # Never accept a URL or repository name from a record.
+        run_id = row["workflow_run_id"]
+        url = public_actions_url("renaesop/free-ds-gw", run_id)
+        if not url or run_id in seen:
+            raise ValueError("invalid or duplicate legacy Actions run")
+        seen.add(run_id)
+        if (row["event"] not in ("workflow_dispatch", "schedule") or row["task_timeout_sec"] not in (3600, 7200)
+                or row["scoring_status"] != "final" or row["selected"] != 19 or row["solved"] > row["selected"]
+                or row["cache_read_tokens"] > row["input_tokens"]):
+            raise ValueError("invalid legacy run metrics")
+        outcome = (row["task_status"], row["exit_code"], row["workflow_conclusion"])
+        if outcome not in (("timeout", 4, "failure"), ("done", 0, "success")):
+            raise ValueError("invalid legacy execution outcome")
+        start, finish = parse_timestamp(row["started_at"]), parse_timestamp(row["finished_at"])
+        wall = row["wall_clock_sec"]
+        # The public timestamps omit fractional seconds, unlike the measured wall time.
+        if (not start or not finish or finish <= start or type(wall) not in (float, int)
+                or not 0 < wall <= 86400 or abs((finish - start).total_seconds() - wall) >= 1):
+            raise ValueError("invalid legacy timing")
+        if "unresolved" in row:
+            keys = row["unresolved"]
+            if safe_keys(keys) != keys or len(keys) != row["selected"] - row["solved"]:
+                raise ValueError("invalid legacy unresolved challenges")
+        elif row["goals_total"] == 0 or row["goals_met"] > row["goals_total"]:
+            raise ValueError("invalid legacy goal count")
+        row["actions_url"] = url
+    return rows
+
+
+def render_legacy_results() -> str:
+    articles = []
+    for row in load_legacy_results():
+        trigger = "Manual" if row["event"] == "workflow_dispatch" else "Scheduled"
+        if "unresolved" in row:
+            note = "Unresolved · " + ", ".join(f"<code>{esc(key)}</code>" for key in row["unresolved"])
+        else:
+            note = f'Task goals {row["goals_met"]}/{row["goals_total"]} · {fint(row["findings"])} findings'
+        articles.append(f"""
+        <article>
+          <h3>{trigger} · {row['task_timeout_sec'] // 3600}h task budget · <a href="{esc(row['actions_url'])}" rel="noopener noreferrer">Actions #{row['workflow_run_id']}</a></h3>
+          <p class="muted">{time_text(row['started_at'])} – {time_text(row['finished_at'])}</p>
+          <p><strong>{row['solved']}/{row['selected']} ({fpct(row['solved'] / row['selected'])})</strong> · Truth-delta score · {esc(row['scoring_status'])}</p>
+          <p>Task {esc(row['task_status'])} · exit {row['exit_code']} · workflow {esc(row['workflow_conclusion'])}</p>
+          <p>{fint(row['turns'])} turns · {fnum(row['wall_clock_sec'])} s wall time</p>
+          <p>Tokens (input / output / cache read)<br>{fint(row['input_tokens'])} / {fint(row['output_tokens'])} / {fint(row['cache_read_tokens'])}</p>
+          <p class="muted">{note}</p>
+        </article>""")
+    return f"""
+    <section class="card legacy" id="legacy-results">
+      <h2>Legacy historical results (not baseline) {badge("Historical context only", "warn")}</h2>
+      <p>These full-suite runs predate the current requirements for per-case evidence, immutable snapshots and sample IDs. The available evidence cannot produce valid scores under the current strict protocol.</p>
+      <p>Score and execution are independent. A final truth-delta score can coexist with a task timeout and a failed workflow.</p>
+      <div class="legacy-grid">{''.join(articles)}</div>
+      <p>Excluded from current baselines, trends, alert thresholds, comparisons and <code>history.json</code> aggregates.</p>
+    </section>"""
+
+
 def public_page(title: str, body: str) -> str:
     return f"""<!doctype html>
 <html lang="en">
@@ -2250,6 +2336,7 @@ def public_page(title: str, body: str) -> str:
 <body>
 <main>
   {body}
+  {render_legacy_results()}
   {SOURCES}
 </main>
 </body>
@@ -2285,6 +2372,7 @@ def render_all_runs_html(runs: list[dict[str, Any]]) -> str:
       <p class="muted">ARTEX evaluation archive · {fint(len(runs))} records across all events and attempts.</p>
       <nav aria-label="Archive navigation">
         <a class="primary" href="index.html">Scheduled dashboard</a>
+        <a href="#legacy-results">Legacy results</a>
         <a class="file" href="history.json">Download history JSON</a>
       </nav>
     </header>
@@ -2360,9 +2448,10 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
         summary = (f"The archive contains {groups}. Manual validation runs may cover only part of the suite."
                    if groups else "The archive is empty. The first scheduled run will appear here after archiving.")
         return public_page("ARTEX nightly evaluation history", f"""
-        <header class="hero intro">
+        <header class="hero">
           <h1>ARTEX nightly evaluation history</h1>
-          <p class="muted">This dashboard shows only the first attempt of each scheduled nightly run.</p>
+          <p class="muted">Dashboard statistics cover only the first attempt of each scheduled nightly run.</p>
+          <nav aria-label="Dashboard navigation"><a href="#legacy-results">Legacy results</a></nav>
         </header>
         <section class="card empty">
           <h2>No scheduled nightly run has been archived yet</h2>
@@ -2547,6 +2636,7 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
         <a href="#baseline">Baseline &amp; alerts</a><a href="#trends">Trends</a>
         <a href="#outcomes">Outcomes</a><a href="#challenges">Challenges</a>
         <a href="#history">Scheduled history</a>
+        <a href="#legacy-results">Legacy results</a>
       </nav>
     </header>
     {cards}
