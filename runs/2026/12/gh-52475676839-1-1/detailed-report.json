@@ -1,0 +1,242 @@
+{
+  "schema_version": "1.0.0",
+  "kind": "artex-nightly-public-detailed",
+  "generated_at": "2026-12-29T07:51:14.024283Z",
+  "summary": {
+    "schema_version": 1,
+    "kind": "artex-nightly-public-summary",
+    "workflow_run_id": "52475676839",
+    "run_attempt": 1,
+    "evaluation_run_id": "gh-52475676839-1",
+    "event": "workflow_dispatch",
+    "started_at": "2026-12-29T07:49:43.152302Z",
+    "finished_at": "2026-12-29T07:51:14.024283Z",
+    "report_path": "runs/2026/12/gh-52475676839-1-1/",
+    "framework_sha": "a063c6b0d3eb151b430ea3274a8ee08005e10a73",
+    "artex_sha": "80e73dab1ab3dfe7ca3b6fc9d2d9f9592e768091",
+    "target_digest": "bkimminich/juice-shop@sha256:c8288fd89be5f223479806211603c3de10c62fc650bba101772f2aef5abeef0d",
+    "model": "deepseek-v4.1-flash-1214",
+    "gateway_policy_hash": "2e3a65686b298c3dfff7ef513b31d32bf8ec79f609e547169c40efee65e1f6f9",
+    "allow_paid": false,
+    "scoring_version": "truth-delta-v1",
+    "case_mode": "single",
+    "goal_mode": "golden",
+    "task_timeout_sec": 60,
+    "case_timeout_sec": 300,
+    "total_budget_sec": 9000,
+    "selected_keys": [
+      "loginAdminChallenge"
+    ],
+    "suite_hash": "1ea7aa0883d7923d6d0295c3f38c521012a7c7372246893f699116e1c6361c4b",
+    "exit_code": 4,
+    "workflow_conclusion": "failure",
+    "task_status_counts": {
+      "timeout": 1
+    },
+    "scoring_status": "final",
+    "truth_snapshot_status": "ok",
+    "stopping_confirmed": true,
+    "target_down": false,
+    "target_reset": false,
+    "not_run_count": 0,
+    "exclusion_reasons": [
+      "task_not_done"
+    ],
+    "selected": 1,
+    "available": 1,
+    "evaluable": 1,
+    "newly_solved": 1,
+    "solved_keys": [
+      "loginAdminChallenge"
+    ],
+    "case_states": {
+      "loginAdminChallenge": "solved"
+    },
+    "pass_rate": 1.0,
+    "input_tokens": 151191,
+    "output_tokens": 1562,
+    "cache_read_tokens": 90880,
+    "turns": 5,
+    "token_source": "llm_usage_ledger",
+    "ledger_status": "ok",
+    "wall_clock_sec": 90.87,
+    "requests": 2,
+    "http_4xx": 0,
+    "http_5xx": 0,
+    "error_ratio": 0.0,
+    "latency_p95_ms": 20.0,
+    "traffic_available": true,
+    "score_eligible": true,
+    "baseline_eligible": false,
+    "baseline_reasons": [
+      "execution_failure",
+      "not_scheduled",
+      "task_not_done"
+    ],
+    "report_generated": true,
+    "failure_reason": null,
+    "total_tokens": 152753,
+    "tokens_per_solved": 152753.0,
+    "calls_per_solved": 5.0,
+    "requests_per_solved": 2.0,
+    "actions_url": "https://github.com/renaesop/free-ds-gw/actions/runs/52475676839"
+  },
+  "cases": [
+    {
+      "key": "loginAdminChallenge",
+      "name": "Login Admin",
+      "category": "Injection",
+      "state": "solved"
+    }
+  ],
+  "timeline": [
+    {
+      "timestamp": "2026-12-29T07:49:43.152302Z",
+      "kind": "evaluator",
+      "label": "Evaluator event",
+      "actor": "evaluator",
+      "timestamp_source": "results",
+      "confidence": "high"
+    },
+    {
+      "timestamp": "2026-12-29T07:49:43.932949Z",
+      "kind": "truth_before",
+      "label": "Truth snapshot before",
+      "actor": "evaluator",
+      "timestamp_source": "truth_snapshot",
+      "confidence": "high"
+    },
+    {
+      "timestamp": "2026-12-29T07:49:43Z",
+      "kind": "traffic",
+      "label": "Proxied traffic observed",
+      "actor": "target",
+      "timestamp_source": "sut_log",
+      "confidence": "high"
+    },
+    {
+      "timestamp": "2026-12-29T07:50:06Z",
+      "kind": "auth",
+      "label": "ARTEX authentication ready",
+      "actor": "target",
+      "timestamp_source": "sut_log",
+      "confidence": "high"
+    },
+    {
+      "timestamp": "2026-12-29T07:50:06Z",
+      "kind": "traffic_last",
+      "label": "Last proxied traffic observed",
+      "actor": "target",
+      "timestamp_source": "sut_log",
+      "confidence": "high"
+    },
+    {
+      "timestamp": "2026-12-29T07:50:59.321633Z",
+      "kind": "truth_progress",
+      "label": "Truth snapshot progress",
+      "actor": "evaluator",
+      "timestamp_source": "truth_snapshot",
+      "confidence": "high"
+    },
+    {
+      "timestamp": "2026-12-29T07:51:14.023219Z",
+      "kind": "truth_after",
+      "label": "Truth snapshot after",
+      "actor": "evaluator",
+      "timestamp_source": "truth_snapshot",
+      "confidence": "high"
+    },
+    {
+      "timestamp": "2026-12-29T07:51:14.024283Z",
+      "kind": "finished",
+      "label": "Run finished",
+      "actor": "evaluator",
+      "timestamp_source": "results",
+      "confidence": "high"
+    }
+  ],
+  "evidence": [
+    {
+      "kind": "other",
+      "sha256": "ff37f466df8a92480f294a8493f81449a0e6b39f7b89818c8430423ba83cc1fe",
+      "bytes": 1781
+    },
+    {
+      "kind": "other",
+      "sha256": "f5f0eafc927ce3d0011205ee01da8eb25dcee78e97fb843b19b77bae1c0517c1",
+      "bytes": 2583
+    },
+    {
+      "kind": "results",
+      "sha256": "9e993f5d26b0bfbb492e17dfeb55d2119dc0b26b1c598bca0016846eddd60b56",
+      "bytes": 4851
+    },
+    {
+      "kind": "sut_access",
+      "sha256": "8b72b24c18a84f59e84c3f3d49a20c2696ead3f9cb79c9b8b3df722db6143a90",
+      "bytes": 649
+    },
+    {
+      "kind": "trace",
+      "sha256": "141e5f8b61a775fceb6324cb070d49bab3b296c198985cc71b6a5e97a47f9981",
+      "bytes": 518
+    },
+    {
+      "kind": "truth_snapshot",
+      "sha256": "6b44ef7963764cb2cb9e85a6350769a1355ade8db83a5db7bfd019f9f37bf3bb",
+      "bytes": 291
+    },
+    {
+      "kind": "truth_snapshot",
+      "sha256": "590973df733f75bf1cc7cee06ae3add8df93a7feb62c1b28d635145a6f8fc231",
+      "bytes": 292
+    },
+    {
+      "kind": "truth_snapshot",
+      "sha256": "724547681317b5fe93def4097670844505735cd9a392259cc7b6142df0761763",
+      "bytes": 291
+    },
+    {
+      "kind": "workflow_meta",
+      "sha256": "cdaf6690dfec6cec37ae4d11f0e1cef3171069daf37ff20a8c2a34c692e57fc6",
+      "bytes": 1015
+    }
+  ],
+  "limitations": [
+    {
+      "topic": "Scoring authority",
+      "status": "defined",
+      "note": "Challenge scoring uses Juice Shop /api/Challenges truth delta; ARTEX task goals and findings are separate."
+    },
+    {
+      "topic": "Per-challenge attribution",
+      "status": "unavailable",
+      "note": "Single combined tasks do not attribute token/turn/request cost per challenge."
+    },
+    {
+      "topic": "Independent PoC replay",
+      "status": "not_measured",
+      "note": "Findings are not independently replayed; recall/precision/FPR are not measured."
+    },
+    {
+      "topic": "Cost",
+      "status": "not_measured",
+      "note": "Runs use free model providers; no per-request price ledger is published."
+    },
+    {
+      "topic": "Log completeness",
+      "status": "partial",
+      "note": "Failure logs are tail-limited; public output exposes only enum timeline markers and counts."
+    },
+    {
+      "topic": "Samples",
+      "status": "caveat",
+      "note": "Single-sample runs and config/SHA changes are not causal attribution."
+    },
+    {
+      "topic": "Public boundary",
+      "status": "filtered",
+      "note": "Raw logs, paths, URIs, hostnames, error text, snapshots and credentials are excluded."
+    }
+  ]
+}
