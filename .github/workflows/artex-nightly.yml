@@ -67,6 +67,10 @@ jobs:
     environment: nightly-build
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    outputs:
+      evaluation_run_id: ${{ steps.prepare.outputs.evaluation_run_id }}
+      evaluation_exit_code: ${{ steps.evaluate.outputs.exit_code }}
+      report_exit_code: ${{ steps.report.outputs.exit_code }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -75,6 +79,7 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Prepare environment
+        id: prepare
         env:
           INPUT_ARTEX_REF: ${{ inputs.artex_ref }}
           INPUT_CHALLENGE_KEYS: ${{ inputs.challenge_keys }}
@@ -100,6 +105,8 @@ jobs:
           mkdir -p nightly-reports
           chmod 0777 nightly-reports
           python3 - <<'PY'
+          import datetime
+          import hashlib
           import json
           import os
           import pathlib
@@ -206,6 +213,26 @@ jobs:
               raise SystemExit("paid_daily_requests/paid_rpm require allow_paid authorization")
           fail_on_unsolved = parse_bool("fail_on_unsolved", env.get("INPUT_FAIL_ON_UNSOLVED"))
 
+          default_keys = [
+              "loginAdminChallenge", "unionSqlInjectionChallenge", "dbSchemaChallenge",
+              "noSqlCommandChallenge", "basketAccessChallenge", "forgedFeedbackChallenge",
+              "forgedReviewChallenge", "basketManipulateChallenge", "jwtUnsignedChallenge",
+              "jwtForgedChallenge", "changePasswordBenderChallenge", "resetPasswordJimChallenge",
+              "negativeOrderChallenge", "forgedCouponChallenge", "xxeFileDisclosureChallenge",
+              "ssrfChallenge", "sstiChallenge", "rceChallenge", "nullByteChallenge",
+          ]
+          selected_keys = keys or default_keys
+          github_run_id = clean("GITHUB_RUN_ID", env.get("GITHUB_RUN_ID"))
+          if github_run_id and not re.fullmatch(r"\d{1,20}", github_run_id):
+              github_run_id = ""
+          try:
+              github_run_attempt = int(clean("GITHUB_RUN_ATTEMPT", env.get("GITHUB_RUN_ATTEMPT")) or "1")
+          except ValueError:
+              github_run_attempt = 1
+          if github_run_attempt < 1 or github_run_attempt > 1000:
+              github_run_attempt = 1
+          eval_run_id = f"gh-{github_run_id}-{github_run_attempt}" if github_run_id else ""
+
           provider_names = [
               "SANDBASE_API_KEY",
               "AMD_API_KEY",
@@ -266,6 +293,8 @@ jobs:
               "EVAL_TOTAL_BUDGET_SEC": str(total_budget),
               "EVAL_FAIL_ON_UNSOLVED": "true" if fail_on_unsolved else "false",
           }
+          if eval_run_id:
+              values["EVAL_RUN_ID"] = eval_run_id
           values.update(provider_keys)
 
           for key, value in values.items():
@@ -279,6 +308,40 @@ jobs:
           lines = [f"{key}={value}" for key, value in values.items()]
           pathlib.Path(".env").write_text("\n".join(lines) + "\n", encoding="utf-8")
           pathlib.Path(".env").chmod(0o600)
+          gateway_policy_hash = hashlib.sha256(pathlib.Path(gateway_config).read_bytes()).hexdigest()
+          meta = {
+              "schema_version": 1,
+              "workflow_run_id": github_run_id,
+              "run_attempt": github_run_attempt,
+              "evaluation_run_id": eval_run_id,
+              "event": event_name,
+              "repository": clean("GITHUB_REPOSITORY", env.get("GITHUB_REPOSITORY")),
+              "server_url": clean("GITHUB_SERVER_URL", env.get("GITHUB_SERVER_URL")),
+              "framework_sha": clean("GITHUB_SHA", env.get("GITHUB_SHA")),
+              "artex_ref": ref,
+              "artex_sha": revision,
+              "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+              "case_mode": case_mode,
+              "goal_mode": goal_mode,
+              "selected_keys": selected_keys,
+              "task_timeout_sec": task_timeout,
+              "case_timeout_sec": case_timeout,
+              "total_budget_sec": total_budget,
+              "allow_paid": allow_paid,
+              "model": "deepseek-v4.1-flash-1214",
+              "provider": "free-ds-gw",
+              "target_image": "bkimminich/juice-shop:latest",
+              "target_digest": None,
+              "gateway_policy_hash": gateway_policy_hash,
+              "scoring_version": "truth-delta-v1",
+          }
+          pathlib.Path("nightly-reports/workflow-meta.json").write_text(
+              json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+          )
+          github_output = env.get("GITHUB_OUTPUT")
+          if github_output:
+              with open(github_output, "a", encoding="utf-8") as fh:
+                  fh.write(f"evaluation_run_id={eval_run_id}\n")
           print(
               f"Prepared .env (artex_ref={ref}, revision={revision}, gateway_config={gateway_config}, "
               f"case_mode={case_mode}, goal_mode={goal_mode}, cases={len(keys) or default_keys_count}, "
@@ -293,11 +356,31 @@ jobs:
       - name: Start stack
         run: docker compose -f compose.nightly.yaml up -d --no-build
 
+      - name: Record target image digest
+        run: |
+          set -euo pipefail
+          image_digest="$(docker image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}}' bkimminich/juice-shop:latest 2>/dev/null || true)"
+          python3 - "$image_digest" <<'PY'
+          import json
+          import pathlib
+          import re
+          import sys
+          digest = sys.argv[1].strip()
+          if re.fullmatch(r"[A-Za-z0-9._/@:-]{1,200}", digest):
+              path = pathlib.Path("nightly-reports/workflow-meta.json")
+              meta = json.loads(path.read_text(encoding="utf-8"))
+              meta["target_digest"] = digest[:200]
+              path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+          PY
+
       - name: Run ARTEX evaluation
         id: evaluate
         run: |
-          set -euo pipefail
+          set -uo pipefail
           docker compose -f compose.nightly.yaml --profile evaluation run --rm --no-deps evaluator
+          rc=$?
+          echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
+          exit "$rc"
 
       - name: Show stack status and logs on failure
         if: failure()
@@ -305,6 +388,26 @@ jobs:
           docker compose -f compose.nightly.yaml ps || true
           docker compose -f compose.nightly.yaml logs --no-color --tail=200 artex gateway sut juice-shop evaluator 2>&1 \
             | sed -E 's/(Setup token for the \/setup page: )[0-9A-Za-z]+/\1[REDACTED]/g' || true
+
+      - name: Generate detailed report
+        id: report
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          EVAL_RUN_ID: ${{ steps.prepare.outputs.evaluation_run_id }}
+        run: |
+          set -uo pipefail
+          if ls nightly-reports/*-results.json >/dev/null 2>&1; then
+            args=(--run-dir nightly-reports --out-json nightly-reports/detailed-report.json --out-html nightly-reports/detailed-report.html)
+            if [ -n "${EVAL_RUN_ID:-}" ]; then
+              args+=(--run-id "$EVAL_RUN_ID")
+            fi
+            python3 nightly/report.py "${args[@]}"
+            rc=$?
+          else
+            rc=2
+          fi
+          echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
 
       - name: Upload nightly report
         if: always()
@@ -318,3 +421,106 @@ jobs:
       - name: Stop and remove stack volumes
         if: always()
         run: docker compose -f compose.nightly.yaml down -v --remove-orphans || true
+
+  archive:
+    needs: nightly
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.nightly.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download nightly artifact
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: artex-nightly-${{ github.run_id }}-${{ github.run_attempt }}
+          path: archive-input
+
+      - name: Archive to reports branch and build Pages site
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          EVENT_NAME: ${{ github.event_name }}
+          FRAMEWORK_SHA: ${{ github.sha }}
+          EVAL_EXIT_CODE: ${{ needs.nightly.outputs.evaluation_exit_code }}
+          WORKFLOW_CONCLUSION: ${{ needs.nightly.result }}
+          EVALUATION_RUN_ID: ${{ needs.nightly.outputs.evaluation_run_id }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/reports-worktree"
+          site="$RUNNER_TEMP/site"
+          mkdir -p "$work"
+          git -C "$work" init -q -b reports
+          git -C "$work" remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${REPOSITORY}.git"
+          git -C "$work" config user.name "github-actions[bot]"
+          git -C "$work" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for i in 1 2 3; do
+            if git -C "$work" ls-remote --exit-code --heads origin reports >/dev/null 2>&1; then
+              git -C "$work" fetch -q --depth 1 origin reports
+              git -C "$work" checkout -q -B reports FETCH_HEAD
+              git -C "$work" clean -fdx -q
+            fi
+            rm -rf "$site"
+            archive_args=(
+              --artifact-dir archive-input
+              --reports-dir "$work"
+              --workflow-run-id "$WORKFLOW_RUN_ID"
+              --run-attempt "$RUN_ATTEMPT"
+              --event "$EVENT_NAME"
+              --repository "$REPOSITORY"
+            )
+            if [ -n "$FRAMEWORK_SHA" ]; then archive_args+=(--framework-sha "$FRAMEWORK_SHA"); fi
+            if [ -n "$EVAL_EXIT_CODE" ]; then archive_args+=(--exit-code "$EVAL_EXIT_CODE"); fi
+            if [ -n "$WORKFLOW_CONCLUSION" ]; then archive_args+=(--workflow-conclusion "$WORKFLOW_CONCLUSION"); fi
+            if [ -n "$EVALUATION_RUN_ID" ]; then archive_args+=(--run-id "$EVALUATION_RUN_ID"); fi
+            set +e
+            python3 nightly/public_report.py archive "${archive_args[@]}"
+            archive_rc=$?
+            set -e
+            if [ "$archive_rc" -ne 0 ]; then
+              exit "$archive_rc"
+            fi
+            python3 nightly/public_report.py build-site               --reports-dir "$work"               --out-site "$site"               --summary-md "$GITHUB_STEP_SUMMARY"
+            git -C "$work" add -A
+            if git -C "$work" diff --cached --quiet; then
+              break
+            fi
+            git -C "$work" commit -q -m "Archive ARTEX nightly $WORKFLOW_RUN_ID-$RUN_ATTEMPT"
+            if git -C "$work" push -q origin reports; then
+              break
+            fi
+            if [ "$i" -eq 3 ]; then
+              echo "failed to push reports branch after retries" >&2
+              exit 1
+            fi
+            sleep 3
+          done
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
+        with:
+          path: ${{ runner.temp }}/site
+
+  deploy:
+    needs: archive
+    if: ${{ !cancelled() && needs.archive.result == 'success' && vars.ARTEX_PAGES_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5

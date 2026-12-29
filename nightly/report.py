@@ -1159,7 +1159,7 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
             cstatus = c.get("comparison_status")
             if has_comparison:
                 if cstatus == "newly_solved":
-                    tag, tag_label = "new", "newly solved (2h)"
+                    tag, tag_label = "new", "newly solved (latest)"
                 elif cstatus == "common_solved":
                     tag, tag_label = "common", "also solved in baseline"
                 elif cstatus == "not_selected_in_comparison":
@@ -1259,7 +1259,7 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
         delta_text = ""
         if comp_delta.get("base_evidence_consistent"):
             delta_text = (
-                f"<strong>Newly solved in 2h (+{esc(comp_delta.get('solved_gain'))} / +{esc(comp_delta.get('pass_rate_pp'))} pp):</strong> "
+                f"<strong>Newly solved in latest run (+{esc(comp_delta.get('solved_gain'))} / +{esc(comp_delta.get('pass_rate_pp'))} pp):</strong> "
                 f"{esc(', '.join(added)) or '—'}<br>"
                 f"<strong>Regressed:</strong> {esc(', '.join(regressed)) or 'none'} · "
                 f"<strong>Still unsolved in both:</strong> {esc(', '.join(shared_miss)) or 'none'}"

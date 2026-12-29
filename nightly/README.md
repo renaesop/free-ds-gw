@@ -200,6 +200,85 @@ completion, includes core metrics (pass rate, tokens, turns, noise/latency),
 references, observed visible-log errors and activity states, comparison deltas,
 limitations and artifact SHA-256 provenance.
 
+
+## Public-safe history, reports and GitHub Pages
+
+The evaluation artifact remains a short-lived Actions artifact (30 days). A
+separate public-safe layer builds immutable summaries and publishes them from an
+orphan `reports` branch with GitHub Pages (Actions deployment mode):
+
+- `history/v1/YYYY/MM/<evaluation_run_id>-<attempt>.json` — immutable summary
+  (`schema_version: 1`) projected from evaluator `settings`, `metrics`, `tasks`,
+  truth tri-state and filtered SUT traffic.
+- `runs/YYYY/MM/<evaluation_run_id>-<attempt>/index.html` and
+  `detailed-report.json` — public per-run detail: metrics, challenge states,
+  enum timeline events, evidence type/size/SHA-256, and a validated public
+  Actions run link.
+- Pages build output: `index.html`, `history.json`, `history/YYYY.json`,
+  `runs/...` copied from the branch.
+
+The public projection is an explicit allowlist (`nightly/public_report.py`). It
+never copies raw logs, paths, request URIs, hostnames, IPs, arbitrary error
+text, raw truth snapshots, or credentials. HTML output is escaped and no
+untrusted strings are inserted into scripts. Raw artifact downloads remain in
+the Actions artifact for short-term diagnosis only; do not treat a public-repo
+artifact as private.
+
+Workflow behavior in `.github/workflows/artex-nightly.yml`:
+
+1. `nightly` keeps `contents: read`, records `evaluation_run_id`,
+   `workflow-meta.json`, target image digest and evaluator exit code, preserves
+   the original evaluation failure status, and best-effort generates the local
+   detailed report. `workflow-meta.json` records identity, versions, mode,
+   budgets, selected keys, model, allow_paid, target digest and a hash of the
+   effective gateway policy file (never secrets).
+2. `archive` runs on default-branch `schedule`/`workflow_dispatch` for
+   non-cancelled runs even when evaluation exits 4/fails. It runs on a separate
+   runner without the `nightly-build` environment secrets, validates the
+   downloaded artifact (regular files only, filename allowlist, size/count
+   limits; rejects symlinks and extra files), projects it with
+   `nightly/public_report.py archive`, writes the immutable summary/run pages
+   and pushes to `reports` with ordinary push (no force push). Existing
+   same-path summaries with identical content are skipped; differing content is
+   a conflict. Push conflicts retry from the latest branch tip. Missing
+   artifacts or parse failures archive a status-only placeholder record instead
+   of fabricating metrics.
+3. `deploy` runs only when `archive` succeeds and repository variable
+   `ARTEX_PAGES_ENABLED=true`, with `pages: write`, `id-token: write` and the
+   `github-pages` environment; it deploys the generated `site` artifact. Pages
+   must be enabled once with Settings → Pages → Source: GitHub Actions (or the
+   REST API `build_type=workflow`). If Pages is not enabled, archive still
+   persists the branch.
+
+State dimensions are kept separate:
+
+- `scoring_status=final` requires complete truth evidence; `provisional` uses
+  hollow trend points; `invalid`/`not_run` are gaps and never enter baselines.
+- `score_eligible` allows a final truth score with confirmed stop/complete
+  evidence (including exit 4 timeout records for fixed-budget views);
+  `baseline_eligible` defaults to scheduled healthy runs only (exit 0/3, done,
+  stop confirmed, no target reset) and excludes execution failures.
+- Grouping key (`suite_hash`, mode, budgets, model, target digest, scoring
+  version, allow_paid, gateway policy hash) plus framework/ARTEX SHA; missing
+  metadata is not treated as matching. `per_case` selection order is part of
+  the suite hash.
+- Baselines use the previous 14 same-strict-group eligible scheduled runs in a
+  28-day window, minimum 7 samples, median; the current run is excluded.
+  Initial alerts: pass-rate drop ≥10 pp, tokens or turns ≥25% above median,
+  4xx+5xx ratio +10 pp with ≥100 requests, 5xx ratio +10 pp separately,
+  target reset/invalid evidence/report failure immediately. A second
+  consecutive same-direction breach is escalated in the Actions step summary
+  and site (alerts do not block CI).
+
+Local test commands:
+
+```bash
+python3 nightly/public_report.py validate --artifact-dir /path/to/run
+python3 nightly/public_report.py project --run-dir /path/to/run --out-dir /tmp/public   --workflow-run-id 123 --run-attempt 1 --event schedule --repository owner/repo
+python3 nightly/public_report.py archive --artifact-dir /path/to/run   --reports-dir /tmp/reports-worktree --workflow-run-id 123 --run-attempt 1   --event schedule --repository owner/repo --exit-code 4   --workflow-conclusion failure --run-id <evaluation-run-id>
+python3 nightly/public_report.py build-site --reports-dir /tmp/reports-worktree   --out-site /tmp/site --summary-md /tmp/step-summary.md
+```
+
 ## Local run
 
 Requirements: Docker Engine with Compose v2, Linux recommended (GitHub Actions uses
