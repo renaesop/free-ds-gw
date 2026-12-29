@@ -292,6 +292,22 @@ class TruthError(RuntimeError):
     pass
 
 
+def sut_record_status(record: Any) -> int | None:
+    """Return a valid HTTP status for a SUT record, else None."""
+    if not isinstance(record, dict):
+        return None
+    raw = record.get("status")
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        status = raw
+    elif isinstance(raw, str) and raw.strip().isdigit():
+        status = int(raw.strip())
+    else:
+        return None
+    return status if 100 <= status <= 599 else None
+
+
 def fetch_truth_snapshot(
     juice_url: str, required_keys: list[str], timeout: float = 30.0
 ) -> tuple[dict[str, dict[str, Any]], set[str]]:
@@ -299,7 +315,18 @@ def fetch_truth_snapshot(
         items = fetch_challenges(juice_url, timeout=timeout)
     except Exception as exc:  # noqa: BLE001
         raise TruthError(f"truth API request failed: {exc}") from exc
-    by_key = {str(item.get("key")): item for item in items if item.get("key")}
+    by_key: dict[str, dict[str, Any]] = {}
+    seen_truth_keys: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            raise TruthError("truth API returned a non-object challenge entry")
+        raw_key = item.get("key")
+        if not isinstance(raw_key, str) or not raw_key:
+            raise TruthError("truth API returned a challenge entry without a key")
+        if raw_key in seen_truth_keys:
+            raise TruthError(f"truth API returned duplicate challenge key: {raw_key}")
+        seen_truth_keys.add(raw_key)
+        by_key[raw_key] = item
     missing = [key for key in required_keys if key not in by_key]
     if missing:
         raise TruthError("truth API is missing required keys: " + ", ".join(missing))
@@ -560,6 +587,8 @@ def sut_stats_between(log_path: pathlib.Path, start_line: int) -> dict[str, Any]
                     rec = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(rec, dict) or sut_record_status(rec) is None:
+                    continue
                 if rec.get("probe") == "1":
                     continue  # evaluator health probes are not target traffic
                 stats["lines"].append(rec)
@@ -664,6 +693,7 @@ class TargetMonitor:
         self.has_intask_sample = False
         self.task_started = False
         self.task_epoch = 0
+        self.deadline_boundary: dict[str, Any] | None = None
         self.consecutive_failures = 0
         self.target_reset = False
         self.abort_reason = ""
@@ -745,37 +775,67 @@ class TargetMonitor:
             self.consecutive_failures = 0
             return True, "ok"
 
-    def _probe(self) -> None:
-        reason = ""
+    def capture_deadline_boundary(self) -> dict[str, Any] | None:
+        """Capture authoritative truth at the active task deadline (pre-cleanup)."""
         acquired_at = utc_now_iso()
         with self.lock:
             epoch_at_start = self.task_epoch
         try:
             by_key, solved = fetch_truth_snapshot(self.juice_url, self.selected_keys, timeout=self.timeout_sec)
-            # Also require the SUT path to the target to answer a known-good request.
-            sut_client = HttpClient(self.sut_url, timeout=self.timeout_sec, secrets=[])
-            code, _text, _headers = sut_client.request(
-                "GET",
-                "/rest/admin/application-version",
-                headers={"X-Eval-Probe": "1"},
-                timeout=self.timeout_sec,
-            )
-            if code != 200:
-                raise RuntimeError(f"SUT target probe returned HTTP {code}")
-        except Exception as exc:  # noqa: BLE001
-            reason = str(exc)
+        except Exception:
+            return None
+        accepted, status = self.record_truth_sample(
+            by_key, solved, acquired_at, acquired_at=acquired_at,
+            in_task=True, task_epoch=epoch_at_start,
+        )
+        if not accepted:
+            return None
+        boundary = {"by_key": dict(by_key), "solved": set(solved), "sampled_at": acquired_at}
         with self.lock:
-            if self.stop_event.is_set():
-                return
-            if reason:
-                self._record_failure_locked(reason)
-                return
+            self.deadline_boundary = boundary
+        return boundary
+
+    def _probe(self) -> None:
+        acquired_at = utc_now_iso()
+        with self.lock:
+            epoch_at_start = self.task_epoch
+        truth_reason = ""
+        by_key: dict[str, dict[str, Any]] = {}
+        solved: set[str] = set()
+        try:
+            by_key, solved = fetch_truth_snapshot(self.juice_url, self.selected_keys, timeout=self.timeout_sec)
+        except Exception as exc:  # noqa: BLE001
+            truth_reason = str(exc)
+        sut_reason = ""
+        if not truth_reason:
+            try:
+                sut_client = HttpClient(self.sut_url, timeout=self.timeout_sec, secrets=[])
+                code, _text, _headers = sut_client.request(
+                    "GET",
+                    "/rest/admin/application-version",
+                    headers={"X-Eval-Probe": "1"},
+                    timeout=self.timeout_sec,
+                )
+                if code != 200:
+                    raise RuntimeError(f"SUT target probe returned HTTP {code}")
+            except Exception as exc:  # noqa: BLE001
+                sut_reason = str(exc)
+        if truth_reason:
+            with self.lock:
+                if not self.stop_event.is_set():
+                    self._record_failure_locked(truth_reason)
+            return
+        # Direct truth regression is sticky and checked even when the SUT probe failed.
         accepted, status = self.record_truth_sample(
             by_key, solved, acquired_at, acquired_at=acquired_at,
             in_task=epoch_at_start > 0, task_epoch=epoch_at_start,
         )
         if accepted and epoch_at_start > 0:
             write_truth_snapshot(self.output_dir, self.run_id, "progress", acquired_at, by_key, self.selected_keys)
+        if sut_reason:
+            with self.lock:
+                if not self.stop_event.is_set():
+                    self._record_failure_locked("SUT probe failed: " + sut_reason)
 
     def _run(self) -> None:
         while not self.stop_event.wait(self.interval_sec):
@@ -880,7 +940,7 @@ def run_task(
 
     state = created
     status = str(state.get("status", "created"))
-    deadline = min(overall_deadline, started + max(1, task_timeout) + 30)
+    deadline = min(overall_deadline, started + max(1, task_timeout))
     stop_confirmed = True
     pause_error = ""
     poll_error = ""
@@ -936,6 +996,8 @@ def run_task(
     elif status not in TERMINAL_TASK_STATES:
         forced_timeout = True
         status = "timeout"
+        if target_monitor is not None:
+            target_monitor.capture_deadline_boundary()
         stop_confirmed, pause_error = pause_task_confirmed(client, task_id)
         error_message = "task did not reach a terminal state before deadline"
         if not stop_confirmed:
@@ -1796,10 +1858,19 @@ def main() -> int:
             after_solved = set()
             case_after_written = False
             global_after_written = False
+            deadline_timeout = run.status == "timeout" and target_monitor is not None
+            deadline_boundary = target_monitor.deadline_boundary if deadline_timeout and target_monitor is not None else None
             try:
-                after_map, after_solved = fetch_truth_snapshot(juice_url, selected_keys)
-                after_at = utc_now_iso()
-                if target_monitor is not None:
+                if deadline_boundary is not None:
+                    after_map = dict(deadline_boundary["by_key"])
+                    after_solved = set(deadline_boundary["solved"])
+                    after_at = str(deadline_boundary["sampled_at"])
+                else:
+                    if deadline_timeout:
+                        raise TruthError("deadline truth boundary capture failed")
+                    after_map, after_solved = fetch_truth_snapshot(juice_url, selected_keys)
+                    after_at = utc_now_iso()
+                if deadline_boundary is None and target_monitor is not None:
                     accepted, _sample_status = target_monitor.record_truth_sample(
                         after_map, after_solved, after_at,
                         acquired_at=after_acquired_at, in_task=True,
@@ -2123,49 +2194,62 @@ def main() -> int:
             else:
                 snap_map, snap_solved, snap_at, has_intask = by_key_before, solved_before, truth_before_at, False
             after_acquired_at = utc_now_iso()
+            deadline_timeout = run.status == "timeout" and target_monitor is not None
+            deadline_boundary = target_monitor.deadline_boundary if deadline_timeout and target_monitor is not None else None
             try:
-                by_key, solved_after = fetch_truth_snapshot(juice_url, selected_keys)
-                snapshot_at = utc_now_iso()
-                if monitor_reset:
-                    by_key, solved_after = snap_map, snap_solved
-                    truth_after_at = snap_at
-                    truth_snapshot_status = "target_reset"
-                    single_provisional = True
-                    msg = "final truth snapshot rejected: target state regressed during run"
-                    errors.append(msg)
-                    execution_failures.append(msg)
+                if deadline_boundary is not None:
+                    by_key = dict(deadline_boundary["by_key"])
+                    solved_after = set(deadline_boundary["solved"])
+                    snapshot_at = str(deadline_boundary["sampled_at"])
+                    last_truth_by_key = by_key
+                    truth_after_at = snapshot_at
+                    monitor_errors = target_monitor.errors if target_monitor is not None else []
+                    truth_snapshot_status = "ok" if not monitor_errors else "ok_with_monitor_errors"
                 else:
-                    accepted = True
-                    sample_status = "ok"
-                    if target_monitor is not None:
-                        accepted, sample_status = target_monitor.record_truth_sample(
-                            by_key, solved_after, snapshot_at,
-                            acquired_at=after_acquired_at, in_task=True,
-                        )
-                    if not accepted:
-                        if sample_status == "stale_sample":
-                            newer_map, newer_solved, newer_at, _has = target_monitor.snapshot()
-                            if newer_at:
-                                by_key, solved_after, snapshot_at = newer_map, newer_solved, newer_at
-                                accepted = True
-                            else:
-                                truth_snapshot_status = "unavailable"
+                    if deadline_timeout:
+                        raise TruthError("deadline truth boundary capture failed")
+                    by_key, solved_after = fetch_truth_snapshot(juice_url, selected_keys)
+                    snapshot_at = utc_now_iso()
+                    if monitor_reset:
+                        by_key, solved_after = snap_map, snap_solved
+                        truth_after_at = snap_at
+                        truth_snapshot_status = "target_reset"
+                        single_provisional = True
+                        msg = "final truth snapshot rejected: target state regressed during run"
+                        errors.append(msg)
+                        execution_failures.append(msg)
+                    else:
+                        accepted = True
+                        sample_status = "ok"
+                        if target_monitor is not None:
+                            accepted, sample_status = target_monitor.record_truth_sample(
+                                by_key, solved_after, snapshot_at,
+                                acquired_at=after_acquired_at, in_task=True,
+                            )
+                        if not accepted:
+                            if sample_status == "stale_sample":
+                                newer_map, newer_solved, newer_at, _has = target_monitor.snapshot()
+                                if newer_at:
+                                    by_key, solved_after, snapshot_at = newer_map, newer_solved, newer_at
+                                    accepted = True
+                                else:
+                                    truth_snapshot_status = "unavailable"
+                                    single_provisional = True
+                                    msg = "final truth snapshot was stale and monitor had no newer sample"
+                                    errors.append(msg)
+                                    execution_failures.append(msg)
+                            if not accepted and sample_status != "stale_sample":
+                                by_key, solved_after, truth_after_at, _has = target_monitor.snapshot()
+                                truth_snapshot_status = "target_reset"
                                 single_provisional = True
-                                msg = "final truth snapshot was stale and monitor had no newer sample"
+                                msg = "final truth snapshot rejected: target state regressed"
                                 errors.append(msg)
                                 execution_failures.append(msg)
-                        if not accepted and sample_status != "stale_sample":
-                            by_key, solved_after, truth_after_at, _has = target_monitor.snapshot()
-                            truth_snapshot_status = "target_reset"
-                            single_provisional = True
-                            msg = "final truth snapshot rejected: target state regressed"
-                            errors.append(msg)
-                            execution_failures.append(msg)
-                    if accepted:
-                        last_truth_by_key = by_key
-                        truth_after_at = snapshot_at
-                        monitor_errors = target_monitor.errors if target_monitor is not None else []
-                        truth_snapshot_status = "ok" if not monitor_errors else "ok_with_monitor_errors"
+                        if accepted:
+                            last_truth_by_key = by_key
+                            truth_after_at = snapshot_at
+                            monitor_errors = target_monitor.errors if target_monitor is not None else []
+                            truth_snapshot_status = "ok" if not monitor_errors else "ok_with_monitor_errors"
             except TruthError as exc:
                 if monitor_reset or (target_monitor is not None and target_monitor.target_reset):
                     by_key, solved_after = snap_map, snap_solved
@@ -2322,7 +2406,7 @@ def main() -> int:
             except json.JSONDecodeError:
                 sut_malformed += 1
                 continue
-            if not isinstance(parsed, dict):
+            if not isinstance(parsed, dict) or sut_record_status(parsed) is None:
                 sut_malformed += 1
                 continue
             record = {key: parsed.get(key) for key in sut_allowed if key in parsed}

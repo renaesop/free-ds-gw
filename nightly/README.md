@@ -246,7 +246,15 @@ attempt artifact (including archive-only reruns) and binds metadata to that
 attempt. Missing-artifact placeholders use the trusted workflow/evaluation
 start timestamp and the Actions summary focuses the newly archived record.
 `ok_with_monitor_errors` keeps a final score claim but is marked
-`monitor_errors_observed` and excluded from healthy baselines.
+`monitor_errors_observed` and excluded from healthy baselines. The evaluator
+enforces the active scoring deadline (cleanup grace grants no additional credit
+and a pre-cleanup truth boundary is captured), detects direct-truth regressions
+even if the SUT probe fails, rejects duplicate truth keys, and counts malformed
+SUT records/structures (invalid HTTP statuses, non-objects) as discarded/partial.
+History loading rejects duplicate identities, non-canonical paths and
+contradictory declared counts; summary validation enforces mode-specific task
+cardinality, typed target/stop flags, traffic count conservation and exact
+ratio consistency.
 
 Workflow behavior in `.github/workflows/artex-nightly.yml`:
 

@@ -120,7 +120,7 @@ EXCLUSION_REASONS = {
     "task_not_done", "not_run", "unsupported_suite",
 } | FAILURE_REASONS
 TASK_STATUSES = {"done", "timeout", "error", "target_down", "paused", "cancelled", "not_run", "unknown"}
-CASE_STATES = {"solved", "unsolved", "unknown", "not_run", "pre_solved", "incidental"}
+CASE_STATES = {"solved", "unsolved", "unknown", "not_run", "pre_solved", "incidental", "incidental_late"}
 CERTIFIED_TRAFFIC_STATUSES = {"ok", "metrics_fallback"}
 
 PUBLIC_LIMITATIONS = [
@@ -373,7 +373,7 @@ def fallback_summary(
         stopping_confirmed=None,
         target_down=None,
         target_reset=None,
-        not_run_count=len(keys),
+        not_run_count=0,
         exclusion_reasons=[failure_reason] if failure_reason else [],
         selected=len(keys),
         available=0,
@@ -474,7 +474,7 @@ def base_summary(**kwargs: Any) -> dict[str, Any]:
         (status == "final" and truth_status in {"ok", "ok_with_monitor_errors"} and stopped is True)
         or (status == "provisional" and truth_status in {"ok", "ok_with_monitor_errors", "stale_fallback"})
     )
-    claim_allowed = claim_allowed and target_reset is not True and selected > 0
+    claim_allowed = claim_allowed and target_reset is not True and target_down is not True and selected > 0
     if claim_allowed and not task_counts:
         claim_allowed = False
     if claim_allowed and any(k not in {"done", "timeout"} for k in task_counts):
@@ -491,7 +491,11 @@ def base_summary(**kwargs: Any) -> dict[str, Any]:
         newly_solved = None
         pass_rate = None
         solved_keys = []
-        clean_states = {k: "unknown" for k in selected_keys}
+        clean_states = {
+            k: ("not_run" if clean_states.get(k) == "not_run" else "unknown")
+            for k in selected_keys
+        }
+    effective_not_run = sum(1 for v in clean_states.values() if v == "not_run")
 
     exclusion = sorted({r for r in (kwargs.get("exclusion_reasons") or []) if isinstance(r, str) and r in EXCLUSION_REASONS})
     exit_code = norm_int(kwargs.get("exit_code"), 0, 255)
@@ -530,7 +534,7 @@ def base_summary(**kwargs: Any) -> dict[str, Any]:
         "stopping_confirmed": stopped,
         "target_down": target_down,
         "target_reset": target_reset,
-        "not_run_count": norm_int(kwargs.get("not_run_count"), 0, 10000) or 0,
+        "not_run_count": effective_not_run,
         "exclusion_reasons": exclusion,
         "selected": selected,
         "available": available,
@@ -1081,7 +1085,7 @@ def badge(text: Any, cls: str = "") -> str:
 
 
 def state_badge(state: str) -> str:
-    cls = {"solved": "ok", "unsolved": "miss", "pre_solved": "warn", "incidental": "warn", "not_run": "warn", "unknown": "warn"}.get(state, "warn")
+    cls = {"solved": "ok", "unsolved": "miss", "pre_solved": "warn", "incidental": "warn", "incidental_late": "warn", "not_run": "warn", "unknown": "warn"}.get(state, "warn")
     return badge(state, cls)
 
 
@@ -1293,6 +1297,63 @@ def validate_summary(obj: Any) -> dict[str, Any]:
         raise ValueError("invalid scoring_status")
     if obj.get("truth_snapshot_status") not in TRUTH_STATUSES:
         raise ValueError("invalid truth_snapshot_status")
+    attempt_raw = obj.get("run_attempt")
+    if not isinstance(attempt_raw, int) or isinstance(attempt_raw, bool) or attempt_raw < 1:
+        raise ValueError("invalid run_attempt")
+    wf_run_raw = obj.get("workflow_run_id")
+    if wf_run_raw is not None and (not isinstance(wf_run_raw, str) or not wf_run_raw.isdigit()):
+        raise ValueError("invalid workflow_run_id")
+    if not isinstance(obj.get("report_generated"), bool):
+        raise ValueError("report_generated must be a boolean")
+    for flag in ("stopping_confirmed", "target_down", "target_reset"):
+        if obj.get(flag) is not None and not isinstance(obj.get(flag), bool):
+            raise ValueError(f"{flag} must be a boolean or null")
+    for mode_field in ("case_mode", "goal_mode"):
+        if obj.get(mode_field) is not None and obj.get(mode_field) not in ({"single", "per_case"} if mode_field == "case_mode" else {"golden", "blind"}):
+            raise ValueError(f"invalid {mode_field}")
+    # Traffic measurement conservation/availability checks (legacy records without source stay compatible).
+    traffic_available_raw = obj.get("traffic_available")
+    if not isinstance(traffic_available_raw, bool):
+        raise ValueError("traffic_available must be boolean")
+    source_raw = obj.get("traffic_source")
+    status_raw_traffic = obj.get("traffic_status")
+    if source_raw is not None and source_raw not in {"filtered_sut_access", "empty_sut_file", "metrics_noise_fallback", "unparseable_sut_log", "unavailable"}:
+        raise ValueError("invalid traffic_source")
+    if status_raw_traffic is not None and status_raw_traffic not in {"ok", "partial", "empty", "metrics_fallback", "unavailable"}:
+        raise ValueError("invalid traffic_status")
+    legacy_traffic = "traffic_source" not in obj
+    req_raw = obj.get("requests")
+    s4_raw = obj.get("http_4xx")
+    s5_raw = obj.get("http_5xx")
+    if traffic_available_raw:
+        if req_raw is not None:
+            if not isinstance(req_raw, int) or isinstance(req_raw, bool) or req_raw < 0:
+                raise ValueError("invalid requests")
+            if isinstance(s4_raw, int) and not isinstance(s4_raw, bool):
+                if s4_raw < 0:
+                    raise ValueError("invalid http_4xx")
+                if isinstance(s5_raw, int) and not isinstance(s5_raw, bool):
+                    if s5_raw < 0 or s4_raw + s5_raw > req_raw:
+                        raise ValueError("http error counts exceed requests")
+            if not legacy_traffic:
+                effective_traffic_status = status_raw_traffic or "unavailable"
+                if effective_traffic_status in CERTIFIED_TRAFFIC_STATUSES:
+                    if req_raw > 0:
+                        if not isinstance(s4_raw, int) or not isinstance(s5_raw, int):
+                            raise ValueError("certified traffic requires error counts")
+                        expected_ratio = (s4_raw + s5_raw) / req_raw
+                        if obj.get("error_ratio") is None or abs(float(obj.get("error_ratio")) - expected_ratio) > 1e-4:
+                            raise ValueError("error_ratio does not match traffic counts")
+                    elif obj.get("error_ratio") is not None:
+                        raise ValueError("zero-request traffic cannot have an error ratio")
+                elif effective_traffic_status == "partial":
+                    if obj.get("error_ratio") is not None:
+                        raise ValueError("partial traffic cannot carry certified error ratio")
+                elif effective_traffic_status in {"empty", "unavailable"} and req_raw > 0:
+                    raise ValueError("unavailable/empty traffic cannot carry requests")
+    else:
+        if req_raw is not None or s4_raw is not None or s5_raw is not None or obj.get("error_ratio") is not None:
+            raise ValueError("unavailable traffic must be null")
     if obj.get("report_generated") is False:
         if obj.get("failure_reason") is None:
             raise ValueError("failed report requires failure_reason")
@@ -1312,10 +1373,29 @@ def validate_summary(obj: Any) -> dict[str, Any]:
             raise ValueError("invalid task status count")
         clean_counts[k] = iv
     if newly_int is not None and (status_raw in {"final", "provisional"}):
+        if obj.get("event") not in {"schedule", "workflow_dispatch"}:
+            raise ValueError("score claim requires known event")
+        if obj.get("case_mode") not in {"single", "per_case"}:
+            raise ValueError("score claim requires known case mode")
         if not clean_counts:
             raise ValueError("score claim requires task outcomes")
         if any(k not in {"done", "timeout"} for k in clean_counts):
             raise ValueError("score claim has non-final task outcome")
+        if status_raw == "final":
+            if obj.get("stopping_confirmed") is not True or obj.get("target_down") is not False or obj.get("target_reset") is not False:
+                raise ValueError("final score requires confirmed stop and explicit healthy target flags")
+            if obj.get("truth_snapshot_status") not in {"ok", "ok_with_monitor_errors"}:
+                raise ValueError("final score requires healthy truth status")
+        if status_raw == "provisional":
+            if obj.get("target_down") is not False or obj.get("target_reset") is not False:
+                raise ValueError("provisional score requires explicit target flags")
+        total_tasks = sum(clean_counts.values())
+        if obj.get("case_mode") == "single":
+            if total_tasks != 1:
+                raise ValueError("single mode score requires exactly one task outcome")
+        elif obj.get("case_mode") == "per_case":
+            if total_tasks != declared_selected:
+                raise ValueError("per_case score requires one task outcome per selected case")
         if available_raw != declared_selected:
             raise ValueError("score claim requires full available coverage")
         if not_run_raw != 0 or any(v in {"unknown", "not_run"} for v in raw_states.values()):
@@ -1372,8 +1452,8 @@ def validate_summary(obj: Any) -> dict[str, Any]:
         error_ratio=obj.get("error_ratio"),
         latency_p95_ms=obj.get("latency_p95_ms"),
         traffic_available=obj.get("traffic_available"),
-        traffic_source=obj.get("traffic_source"),
-        traffic_status=obj.get("traffic_status"),
+        traffic_source=obj.get("traffic_source") or ("filtered_sut_access" if obj.get("traffic_available") else "unavailable"),
+        traffic_status=obj.get("traffic_status") or ("ok" if obj.get("traffic_available") else "unavailable"),
         traffic_discarded_records=obj.get("traffic_discarded_records"),
         truth_monitor_error_count=obj.get("truth_monitor_error_count"),
         incidental_solved_count=obj.get("incidental_solved_count"),
@@ -1721,6 +1801,8 @@ def compute_alerts_no_escalate(summary: dict[str, Any], all_runs: list[dict[str,
 def load_history(reports_dir: pathlib.Path) -> list[dict[str, Any]]:
     root = reports_dir / "history" / "v1"
     summaries: list[dict[str, Any]] = []
+    seen_identities: set[tuple[Any, ...]] = set()
+    seen_paths: set[str] = set()
     if not root.exists():
         return summaries
     for path in sorted(root.rglob("*.json")):
@@ -1730,7 +1812,26 @@ def load_history(reports_dir: pathlib.Path) -> list[dict[str, Any]]:
             raise ValueError("history summary too large")
         obj = json.loads(path.read_text(encoding="utf-8"))
         clean = validate_summary(obj)
-        clean["_history_path"] = str(path.relative_to(reports_dir)).replace(os.sep, "/")
+        rel = str(path.relative_to(reports_dir)).replace(os.sep, "/")
+        if rel in seen_paths:
+            raise ValueError("duplicate history path")
+        seen_paths.add(rel)
+        identity = (clean.get("workflow_run_id"), clean.get("run_attempt"), clean.get("evaluation_run_id"))
+        if identity in seen_identities:
+            raise ValueError("duplicate history run identity")
+        seen_identities.add(identity)
+        run_key = f"{clean['evaluation_run_id']}-{clean['run_attempt']}"
+        if path.name != f"{run_key}.json":
+            raise ValueError("history filename does not match canonical run identity")
+        started = parse_timestamp(clean.get("started_at"))
+        if started is not None:
+            expected_parent = f"{started.year:04d}/{started.month:02d}"
+            if path.parent.name != f"{started.month:02d}" or path.parent.parent.name != f"{started.year:04d}":
+                raise ValueError("history path date does not match started_at")
+            expected_report_path = f"runs/{started.year:04d}/{started.month:02d}/{run_key}/"
+            if clean.get("report_path") != expected_report_path:
+                raise ValueError("history report_path does not match run identity/time")
+        clean["_history_path"] = rel
         summaries.append(clean)
     summaries.sort(key=lambda s: (sort_time(s), s.get("_history_path", "")))
     return summaries
@@ -1836,8 +1937,12 @@ def window_stats(runs: list[dict[str, Any]], days: int, reference: dt.datetime |
         and isinstance(r.get("pass_rate"), (int, float))
         and 0 <= r.get("pass_rate") <= 1
     ]
-    token_vals = [r.get("total_tokens") for r in final_runs if isinstance(r.get("total_tokens"), (int, float))]
-    turn_vals = [r.get("turns") for r in final_runs if isinstance(r.get("turns"), (int, float))]
+    ledger_runs = [
+        r for r in final_runs
+        if r.get("token_source") == "llm_usage_ledger" and r.get("ledger_status") == "ok"
+    ]
+    token_vals = [r.get("total_tokens") for r in ledger_runs if isinstance(r.get("total_tokens"), (int, float))]
+    turn_vals = [r.get("turns") for r in ledger_runs if isinstance(r.get("turns"), (int, float))]
     error_vals = [
         float(exact_error_fraction(r)) for r in final_runs
         if r.get("traffic_available") and r.get("traffic_status") in CERTIFIED_TRAFFIC_STATUSES
@@ -2043,10 +2148,10 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
       <p>Same strict config/SHA group · {fint(baseline.get('samples'))} baseline-eligible runs in window (max {baseline.get('max_samples')}, {baseline.get('window_days')} days) · pass-rate baseline {esc(yes_no(baseline.get('available')))} ({esc(baseline.get('reason'))})</p>
       <table><thead><tr><th>Metric</th><th>Baseline median (effective n / range)</th><th>Latest</th></tr></thead><tbody>
         <tr><td>Pass rate (final only)</td><td>{esc(base_cell('pass_rate', fpct))}</td><td>{esc(fpct(latest.get('pass_rate')))}</td></tr>
-        <tr><td>Tokens (ledger only)</td><td>{esc(base_cell('total_tokens', fint))}</td><td>{fint(latest.get('total_tokens'))}</td></tr>
-        <tr><td>Turns (ledger only)</td><td>{esc(base_cell('turns', fint))}</td><td>{fint(latest.get('turns'))}</td></tr>
-        <tr><td>4xx+5xx ratio (requests ≥100)</td><td>{esc(base_cell('error_ratio', fpct))}</td><td>{esc(fpct(latest_error_ratio))}</td></tr>
-        <tr><td>5xx ratio (requests ≥100)</td><td>{esc(base_cell('http_5xx_ratio', fpct))}</td><td>{esc(fpct(latest_five_ratio))}</td></tr>
+        <tr><td>Tokens (ledger only)</td><td>{esc(base_cell('total_tokens', lambda v: fnum(v, 1)))}</td><td>{fint(latest.get('total_tokens')) if latest.get('token_source') == 'llm_usage_ledger' and latest.get('ledger_status') == 'ok' else 'N/A (not ledger/ok)'}</td></tr>
+        <tr><td>Turns (ledger only)</td><td>{esc(base_cell('turns', lambda v: fnum(v, 1)))}</td><td>{fnum(latest.get('turns'), 1) if latest.get('token_source') == 'llm_usage_ledger' and latest.get('ledger_status') == 'ok' else 'N/A (not ledger/ok)'}</td></tr>
+        <tr><td>4xx+5xx ratio (requests ≥100)</td><td>{esc(base_cell('error_ratio', fpct))}</td><td>{esc(fpct(latest_error_ratio)) if latest.get('traffic_status') in CERTIFIED_TRAFFIC_STATUSES and isinstance(latest.get('requests'), int) and latest['requests'] >= 100 else '— (requires ≥100 certified requests)'}</td></tr>
+        <tr><td>5xx ratio (requests ≥100)</td><td>{esc(base_cell('http_5xx_ratio', fpct))}</td><td>{esc(fpct(latest_five_ratio)) if latest.get('traffic_status') in CERTIFIED_TRAFFIC_STATUSES and isinstance(latest.get('requests'), int) and latest['requests'] >= 100 else '— (requires ≥100 certified requests)'}</td></tr>
       </tbody></table>
       <p class="muted">Alerts are exploratory operational heuristics, not calibrated significance tests; thresholds require ≥7 qualifying observations per metric, comparable ledger/traffic measurement and final status. Challenges are correlated observations sharing one agent/target/budget/provider; one challenge is 5.26 pp in the 19-key suite. Baseline excludes execution failures, so healthy baselines have survivorship bias; fixed-budget outcomes are shown separately below.</p>
       {render_alert_list(alerts)}
@@ -2067,8 +2172,8 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
       <h2>Outcome distributions and failure prevalence</h2>
       <p class="muted">Outcome medians below use only the {esc(group_label)}; all-archive operational failure counts are listed separately over {fint(len(runs))} archived runs. Medians are final-status only and report effective n.</p>
       <table><thead><tr><th>Population (comparable group)</th><th>Runs</th><th>Median pass rate</th><th>Median tokens (ledger valid)</th><th>Denominator</th></tr></thead><tbody>
-        <tr><td>Healthy completion (final, exit 0/3, all tasks done, stop confirmed)</td><td>{fint(len(healthy_runs))}</td><td>{esc(med_col(healthy_runs, 'pass_rate', fpct))}</td><td>{fint(median_or_none([r.get('total_tokens') for r in healthy_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok']))} (n={fint(sum(1 for r in healthy_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok' and isinstance(r.get('total_tokens'), (int, float))))})</td><td>comparable group n={fint(len(group_runs))}</td></tr>
-        <tr><td>Fixed-budget final score-eligible (explicit task timeout, confirmed final truth)</td><td>{fint(len(fixed_budget_runs))}</td><td>{esc(med_col(fixed_budget_runs, 'pass_rate', fpct))}</td><td>{fint(median_or_none([r.get('total_tokens') for r in fixed_budget_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok']))} (n={fint(sum(1 for r in fixed_budget_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok' and isinstance(r.get('total_tokens'), (int, float))))})</td><td>comparable group n={fint(len(group_runs))}</td></tr>
+        <tr><td>Healthy completion (final, exit 0/3, all tasks done, stop confirmed)</td><td>{fint(len(healthy_runs))}</td><td>{esc(med_col(healthy_runs, 'pass_rate', fpct))}</td><td>{fnum(median_or_none([r.get('total_tokens') for r in healthy_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok']), 1)} (n={fint(sum(1 for r in healthy_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok' and isinstance(r.get('total_tokens'), (int, float))))})</td><td>comparable group n={fint(len(group_runs))}</td></tr>
+        <tr><td>Fixed-budget final score-eligible (explicit task timeout, confirmed final truth)</td><td>{fint(len(fixed_budget_runs))}</td><td>{esc(med_col(fixed_budget_runs, 'pass_rate', fpct))}</td><td>{fnum(median_or_none([r.get('total_tokens') for r in fixed_budget_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok']), 1)} (n={fint(sum(1 for r in fixed_budget_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok' and isinstance(r.get('total_tokens'), (int, float))))})</td><td>comparable group n={fint(len(group_runs))}</td></tr>
       </tbody></table>
       <p class="muted">Operational counts over all {fint(len(runs))} archived runs: execution failure (exit not 0/3) {fint(execution_failure_count)} ({esc(f'{100*execution_failure_count/len(runs):.1f}%')}); task not done {fint(task_failure_count)} ({esc(f'{100*task_failure_count/len(runs):.1f}%')}); explicit task timeout observed {fint(timeout_count)} ({esc(f'{100*timeout_count/len(runs):.1f}%')}); invalid/not-run evidence or failure record {fint(invalid_evidence_count)} ({esc(f'{100*invalid_evidence_count/len(runs):.1f}%')}); missing artifact placeholder {fint(missing_artifact_count)}; report not generated {fint(report_failure_count)}; task outcome counts: {esc(', '.join(f'{k}={v}' for k,v in sorted(task_outcome_counts.items())) or 'none')}; scoring statuses: {esc(', '.join(f'{k}={v}' for k,v in sorted(status_counts.items())))}.</p>
     </section>"""
@@ -2086,8 +2191,8 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
             <div><span>final scores (n)</span><strong>{fint(st.get('valid_scores'))}</strong></div>
             <div><span>provisional (hollow, excluded)</span><strong>{fint(st.get('provisional_scores'))}</strong></div>
             <div><span>median pass rate (n={fint(wc.get('pass_rate'))})</span><strong>{esc(fpct(st.get('median_pass_rate')))}</strong></div>
-            <div><span>median tokens (n={fint(wc.get('total_tokens'))})</span><strong>{fint(st.get('median_total_tokens'))}</strong></div>
-            <div><span>median turns (n={fint(wc.get('turns'))})</span><strong>{fint(st.get('median_turns'))}</strong></div>
+            <div><span>median tokens (ledger, n={fint(wc.get('total_tokens'))})</span><strong>{fnum(st.get('median_total_tokens'), 1)}</strong></div>
+            <div><span>median turns (ledger, n={fint(wc.get('turns'))})</span><strong>{fnum(st.get('median_turns'), 1)}</strong></div>
             <div><span>median noise (n={fint(wc.get('error_ratio'))})</span><strong>{esc(fpct(st.get('median_error_ratio')))}</strong></div>
           </div>
         </div>""")
