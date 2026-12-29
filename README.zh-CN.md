@@ -73,7 +73,7 @@ services:
 
 仓库内置 ARTEX nightly build 与靶场评测流水线：从上游 `main` 构建 ARTEX，以 dev/无容器沙箱模式运行，把本网关作为 OpenAI 兼容 LLM provider，并按靶场方案启动 `eval_front` / `eval_back` 隔离网络、SUT 反向代理、OWASP Juice Shop 与自动裁判。完整架构、指标说明和本地运行方式见 [nightly/README.md](nightly/README.md)。
 
-GitHub Actions 工作流 `.github/workflows/artex-nightly.yml` 每日北京时间 02:00 自动执行，也可手动触发。需要先在仓库 Actions secrets 配置至少一个上游密钥（如 `AMD_API_KEY`、`VULTR_API_KEY`、`SANDBASE_API_KEY`、`ORCA_API_KEY` 或 `OPENFERENCE_API_KEY`），或同时配置 `DEEPSEEK_API_KEY` / `OPENROUTER_API_KEY` 并启用付费兜底（手动触发勾选 `allow_paid`，定时任务设置仓库变量 `ARTEX_NIGHTLY_ALLOW_PAID=true`）。评测结果（JSON、Markdown、JSONL trace 与 SUT 日志）作为 Actions artifact 保留 30 天。
+GitHub Actions 工作流 `.github/workflows/artex-nightly.yml` 每日北京时间 01:00 自动执行，也可手动触发。需要先在仓库 Actions secrets 配置至少一个上游密钥（如 `AMD_API_KEY`、`VULTR_API_KEY`、`SANDBASE_API_KEY`、`ORCA_API_KEY` 或 `OPENFERENCE_API_KEY`），或同时配置 `DEEPSEEK_API_KEY` / `OPENROUTER_API_KEY` 并启用付费兜底（手动触发勾选 `allow_paid`，定时任务设置仓库变量 `ARTEX_NIGHTLY_ALLOW_PAID=true`）。评测结果（JSON、Markdown、JSONL trace 与 SUT 日志）作为 Actions artifact 保留 30 天。
 
 ### 评测结果
 

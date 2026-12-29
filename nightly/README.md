@@ -451,8 +451,8 @@ Notes:
 
 ## GitHub Actions
 
-`.github/workflows/artex-nightly.yml` runs daily at 02:00 Asia/Shanghai
-(`0 18 * * *` UTC) and supports manual dispatch with:
+`.github/workflows/artex-nightly.yml` runs daily at 01:00 Asia/Shanghai
+(`0 17 * * *` UTC) and supports manual dispatch with:
 
 - `artex_ref` — upstream ref to build (default `main`)
 - `challenge_keys` — comma-separated Juice Shop keys (empty = all 19 current keys)

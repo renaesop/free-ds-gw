@@ -2,8 +2,8 @@ name: ARTEX nightly evaluation
 
 on:
   schedule:
-    # 02:00 Asia/Shanghai (18:00 UTC previous day)
-    - cron: '0 18 * * *'
+    # 01:00 Asia/Shanghai (17:00 UTC previous day)
+    - cron: '0 17 * * *'
   workflow_dispatch:
     inputs:
       artex_ref:

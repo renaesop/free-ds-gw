@@ -77,7 +77,7 @@ The workflow uses the automatically issued `GITHUB_TOKEN`. Only the publishing j
 
 The nightly workflow builds ARTEX from upstream `main` and runs it in development mode with container sandboxing disabled. ARTEX uses this gateway as its OpenAI-compatible LLM provider. The evaluation environment includes isolated `eval_front` and `eval_back` networks, a reverse proxy for the system under test (SUT), OWASP Juice Shop, and an automated judge. See [nightly/README.md](nightly/README.md) for the architecture, metrics, and local setup.
 
-The GitHub Actions workflow `.github/workflows/artex-nightly.yml` runs daily at 02:00 Beijing time (UTC+8) and also supports manual runs. Configure at least one of the following repository Actions secrets.
+The GitHub Actions workflow `.github/workflows/artex-nightly.yml` runs daily at 01:00 Beijing time (UTC+8) and also supports manual runs. Configure at least one of the following repository Actions secrets.
 
 - For free or evaluation providers, set `AMD_API_KEY`, `VULTR_API_KEY`, `SANDBASE_API_KEY`, `ORCA_API_KEY`, or `OPENFERENCE_API_KEY`.
 - For paid fallback, set `DEEPSEEK_API_KEY` or `OPENROUTER_API_KEY` and enable paid access. Select `allow_paid` for a manual run or set the repository variable `ARTEX_NIGHTLY_ALLOW_PAID=true` for scheduled runs.
