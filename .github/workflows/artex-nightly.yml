@@ -377,6 +377,7 @@ jobs:
         id: evaluate
         run: |
           set -uo pipefail
+          set +e
           docker compose -f compose.nightly.yaml --profile evaluation run --rm --no-deps evaluator
           rc=$?
           echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
@@ -423,6 +424,7 @@ jobs:
           EVAL_RUN_ID: ${{ steps.prepare.outputs.evaluation_run_id }}
         run: |
           set -uo pipefail
+          set +e
           if ls nightly-reports/*-results.json >/dev/null 2>&1; then
             args=(--run-dir nightly-reports --out-json nightly-reports/detailed-report.json --out-html nightly-reports/detailed-report.html)
             if [ -n "${EVAL_RUN_ID:-}" ]; then
