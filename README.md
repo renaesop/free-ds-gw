@@ -1,18 +1,20 @@
 # Free DS Gateway
 
-用一个 OpenAI 兼容入口调用 DeepSeek V4.1 Flash 1214。网关内嵌 [Bifrost Go SDK](https://github.com/maximhq/bifrost) v1.21.0，Bifrost 管理各渠道的密钥、连接池与普通 / 流式转发。网关按会话、可用时段和本地额度选渠道。无需单独安装 Bifrost、Redis 或数据库。
+**English** · [简体中文](./README.zh-CN.md)
 
-**默认只监听本机，付费关闭。** 适合个人或内部开发评测。每个启用的上游都可能收到完整请求，包括历史消息、工具参数和图片。请只启用你信任且有权使用的渠道。AMD 和 ModelScope 仅限开发评估，勿共享密钥、用于生产或向其提交敏感数据。
+Access DeepSeek V4.1 Flash 1214 through a single OpenAI-compatible endpoint. The gateway routes requests based on the session, each provider’s availability window, and local quotas. The embedded [Bifrost Go SDK](https://github.com/maximhq/bifrost) v1.21.0 manages provider keys, connection pools, and both streaming and non-streaming requests. You don’t need to install Bifrost, Redis, or a separate database.
 
-## 服务器部署（GHCR）
+**By default, the gateway listens on localhost only and paid providers are disabled.** Use it for personal or internal development and evaluation. Any enabled provider may receive the full request, including message history, tool arguments, and images. Enable only providers you trust and are authorized to use. AMD and ModelScope are for development and evaluation only. Don’t share their keys, use them in production, or send them sensitive data.
 
-[自动构建记录](https://github.com/renaesop/free-ds-gw/actions/workflows/ghcr.yml) · [镜像包](https://github.com/renaesop/free-ds-gw/pkgs/container/free-ds-gw) · [Compose 文件](https://github.com/renaesop/free-ds-gw/blob/main/compose.ghcr.yaml)
+## Deploy from GitHub Container Registry (GHCR)
 
-服务器需要 Docker 和 Compose v2，支持 Linux amd64、arm64。使用镜像内置的默认路由，服务器仅需 `compose.yaml` 和本地 `.env`。无需 Go、源码或本地编译。
+[Build history](https://github.com/renaesop/free-ds-gw/actions/workflows/ghcr.yml) · [Container image](https://github.com/renaesop/free-ds-gw/pkgs/container/free-ds-gw) · [Compose file](https://github.com/renaesop/free-ds-gw/blob/main/compose.ghcr.yaml)
 
-### 首次安装
+The image supports Linux on amd64 and arm64. Install Docker and Compose v2 on the server. With the built-in routing configuration, you only need `compose.yaml` and a local `.env` file. You can deploy without Go, a source checkout, or a local build.
 
-在服务器的空目录运行以下命令。它会下载 Compose 文件和空模板，只在本地生成随机网关令牌。已有的 `.env` 会保留。
+### First installation
+
+Run these commands in an empty directory on the server. They download the Compose file and an empty environment template, then generate a random gateway token locally. If you already have a `.env` file, the commands preserve its contents.
 
 ```bash
 mkdir -p free-ds-gw && cd free-ds-gw
@@ -25,9 +27,9 @@ fi
 chmod 600 .env
 ```
 
-用本地编辑器在 `.env` 填入至少一个上游密钥。也可使用已经准备好的 `.env`。保管好 `GATEWAY_API_KEY`，客户端用它连接网关。不要将密钥写入 Git、Compose 文件、镜像或 Actions 日志。
+Open `.env` in a local editor and add at least one provider API key. You can also supply a prepared `.env` file. Keep `GATEWAY_API_KEY` private. Clients use it to authenticate with the gateway. Keep all keys out of Git, Compose files, container images, and Actions logs.
 
-如果 GHCR 包是私有的，先用对该包有读取权限的账号运行 `docker login ghcr.io -u 你的GitHub用户名`，在密码提示处输入有 `read:packages` 权限的 GitHub 个人访问令牌（classic）。公开包可直接拉取。服务器不需要包写入权限，GitHub 仓库和镜像包的可见性分别管理。
+For a private GHCR package, run `docker login ghcr.io -u YOUR_GITHUB_USERNAME` with an account that can read the package. At the password prompt, enter a GitHub personal access token (classic) with the `read:packages` scope. Public packages allow anonymous pulls. The server only needs read access. GitHub manages repository and package visibility separately.
 
 ```bash
 docker compose pull
@@ -36,23 +38,25 @@ docker compose ps
 curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8787/healthz
 ```
 
-已克隆仓库时，可直接在仓库根目录运行 `docker compose -f compose.ghcr.yaml up -d --pull always`。仓库里的 `compose.yaml` 仍用于源码构建和本地离线镜像。
+If you’ve already cloned the repository, run `docker compose -f compose.ghcr.yaml up -d --pull always` from its root. The repository’s `compose.yaml` is for source builds and locally loaded images.
 
-### 更新与回滚
+### Updates and rollbacks
 
-- 更新镜像后运行 `docker compose pull && docker compose up -d`。只改了密钥时运行 `docker compose up -d --force-recreate`。
-- 可在服务器的 `.env` 设置 `GATEWAY_TAG=sha-完整的40位提交号` 或 `GATEWAY_TAG=v1.2.3`，选择已经发布的标签再执行更新。默认使用 `latest`。若要固定到不可变镜像，在 Compose 的 `image` 字段使用构建摘要中的 `ghcr.io/renaesop/free-ds-gw@sha256:...`。
-- 默认仅绑定 `127.0.0.1:8787`。在 `.env` 设置 `GATEWAY_PORT` 可修改宿主机端口。跨机器调用请使用受控的私网或带 TLS 的反向代理。
-- `quota` 命名卷保存限额和冷却记录，更新时保持目录名和 Compose 项目名不变。请勿使用 `docker compose down -v`，它会删除计数卷。内存会话绑定在重建容器时清空。
+- To update, run `docker compose pull && docker compose up -d`. If only the keys have changed, run `docker compose up -d --force-recreate`.
+- To select a published version, set `GATEWAY_TAG=sha-<full-40-character-commit-SHA>` or `GATEWAY_TAG=v1.2.3` in the server’s `.env`, then run the update command. The default tag is `latest`. To pin an immutable image, copy the digest reference `ghcr.io/renaesop/free-ds-gw@sha256:...` from the build summary into the Compose `image` field.
+- The gateway listens on `127.0.0.1:8787` by default. Set `GATEWAY_PORT` in `.env` to change the host port. For access from another machine, use a restricted private network or a reverse proxy with TLS.
+- The named volume `quota` stores usage counters and cooldowns. Keep the directory and Compose project names unchanged across updates. **Avoid `docker compose down -v`**, which deletes the volume. Recreating the container clears in-memory session bindings.
 
-### 自定义路由和时段
+### Customize routing and availability
 
-要覆盖内置配置，可在服务器下载并编辑 `config.json`，然后在与 `compose.yaml` 同一目录创建 `compose.override.yaml`。已有自定义配置时直接复用，避免覆盖。
+To override the built-in settings, download and edit `config.json` on the server. Reuse your existing file if you’ve already customized it.
 
 ```bash
 test -e config.json || curl -fsSL https://raw.githubusercontent.com/renaesop/free-ds-gw/main/config.json -o config.json
 chmod 644 config.json
 ```
+
+Create `compose.override.yaml` alongside `compose.yaml` with the following contents.
 
 ```yaml
 services:
@@ -61,21 +65,28 @@ services:
       - ./config.json:/config.json:ro
 ```
 
-`config.json` 只存非保密设置，须允许容器的非 root 用户读取。运行 `docker compose up -d --force-recreate` 使变更生效。自定义文件会覆盖后续版本的内置配置。
+Keep secrets out of `config.json` and make sure the container’s non-root user can read it. Run `docker compose up -d --force-recreate` to apply changes. This file continues to override the built-in configuration after upgrades.
 
-### 发布规则
+### Image publishing
 
-推送到 `main` 会运行 Go 测试、静态检查和 Compose 校验，成功后发布 `latest` 与 `sha-<完整提交号>`。推送 `v*` 标签会发布同名标签与提交号标签，不会覆盖 `latest`。可在 Actions 中选择 `main` 或版本标签手动重跑。发布使用自动签发的 `GITHUB_TOKEN`，仅发布任务有 `packages: write`。发布后会核对双架构清单，并在 amd64 运行镜像内置的 `-check`。更新服务器需要执行上面的拉取和重建命令。
+A push to `main` runs Go tests, static analysis, and Compose validation. If they pass, the workflow publishes `latest` and `sha-<full-commit-SHA>`. Pushing a `v*` tag publishes that tag and the commit tag while leaving `latest` unchanged. You can also run the workflow manually from Actions against `main` or a version tag.
 
-## ARTEX 夜间评测
+The workflow uses the automatically issued `GITHUB_TOKEN`. Only the publishing job has `packages: write` permission. After publication, it checks the image manifest for both architectures and runs the image’s built-in `-check` on amd64. To update an existing server, run the update command above.
 
-仓库内置 ARTEX nightly build 与靶场评测流水线：从上游 `main` 构建 ARTEX，以 dev/无容器沙箱模式运行，把本网关作为 OpenAI 兼容 LLM provider，并按靶场方案启动 `eval_front` / `eval_back` 隔离网络、SUT 反向代理、OWASP Juice Shop 与自动裁判。完整架构、指标说明和本地运行方式见 [nightly/README.md](nightly/README.md)。
+## ARTEX nightly evaluation
 
-GitHub Actions 工作流 `.github/workflows/artex-nightly.yml` 每日北京时间 02:00 自动执行，也可手动触发。需要先在仓库 Actions secrets 配置至少一个上游密钥（如 `AMD_API_KEY`、`VULTR_API_KEY`、`SANDBASE_API_KEY`、`ORCA_API_KEY` 或 `OPENFERENCE_API_KEY`），或同时配置 `DEEPSEEK_API_KEY` / `OPENROUTER_API_KEY` 并启用付费兜底（手动触发勾选 `allow_paid`，定时任务设置仓库变量 `ARTEX_NIGHTLY_ALLOW_PAID=true`）。评测结果（JSON、Markdown、JSONL trace 与 SUT 日志）作为 Actions artifact 保留 30 天。
+The nightly workflow builds ARTEX from upstream `main` and runs it in development mode with container sandboxing disabled. ARTEX uses this gateway as its OpenAI-compatible LLM provider. The evaluation environment includes isolated `eval_front` and `eval_back` networks, a reverse proxy for the system under test (SUT), OWASP Juice Shop, and an automated judge. See [nightly/README.md](nightly/README.md) for the architecture, metrics, and local setup.
 
-## 源码与离线部署
+The GitHub Actions workflow `.github/workflows/artex-nightly.yml` runs daily at 02:00 Beijing time (UTC+8) and also supports manual runs. Configure at least one of the following repository Actions secrets.
 
-在项目目录中使用 Docker Compose v2。首次执行下面的命令会从模板生成本地令牌，已有的 `.env` 会保留。
+- For free or evaluation providers, set `AMD_API_KEY`, `VULTR_API_KEY`, `SANDBASE_API_KEY`, `ORCA_API_KEY`, or `OPENFERENCE_API_KEY`.
+- For paid fallback, set `DEEPSEEK_API_KEY` or `OPENROUTER_API_KEY` and enable paid access. Select `allow_paid` for a manual run or set the repository variable `ARTEX_NIGHTLY_ALLOW_PAID=true` for scheduled runs.
+
+Actions retains evaluation artifacts for 30 days, including JSON and Markdown reports, JSONL traces, and SUT logs.
+
+## Build from source or load an offline image
+
+Use Docker Compose v2 in the project directory. The following commands generate a local token from the template on first use and preserve any existing `.env` file.
 
 ```bash
 if [ ! -e .env ]; then
@@ -85,25 +96,27 @@ chmod 600 .env
 chmod 644 config.json
 ```
 
-编辑 `.env`，至少填入一个上游密钥，建议先用 `VULTR_API_KEY`。仅做脱敏开发评测时可再填 `AMD_API_KEY`。其余留空即可。也可以手动复制 `.env.example`，将 `GATEWAY_API_KEY` 设为独立的高强度随机令牌，至少 16 个字符。密钥只放在环境变量或 `.env` 中。容器以非 root 用户读取挂载的 `config.json`，其中只放非保密设置。
+Edit `.env` and add at least one provider key. Start with `VULTR_API_KEY`. Add `AMD_API_KEY` only for development and evaluation with sanitized data. You can leave the remaining provider keys blank.
 
-**源码启动**
+If you copy `.env.example` manually, set `GATEWAY_API_KEY` to a separate, strong random token of at least 16 characters. Store keys only in environment variables or `.env`. The container reads the mounted `config.json` as a non-root user. Keep this file free of secrets.
+
+**Build and start from source**
 
 ```bash
 docker compose up -d --build
 docker compose logs --tail=20 gateway
 ```
 
-**若使用包含 free-ds-gw.tar 的 Linux amd64 离线包**，可直接加载预构建镜像，跳过源码编译。实际推理仍需联网。
+**Load a prebuilt image** if you have the Linux amd64 offline bundle containing `free-ds-gw.tar`. This skips compilation. Inference still requires internet access.
 
 ```bash
 docker load -i free-ds-gw.tar
 docker compose up -d --no-build
 ```
 
-修改配置或密钥后执行 `docker compose up -d --force-recreate`。执行 `docker compose down` 可停机并保留计数卷。请勿删除 `quota` 卷，否则会丢失本地日用量、滚动限额和冷却状态。
+After changing keys or configuration, run `docker compose up -d --force-recreate`. To stop the gateway and keep the counters, run `docker compose down`. Deleting the `quota` volume erases local daily usage, rolling rate limits, and cooldown state.
 
-### 首次调用
+### Send your first request
 
 ```bash
 KEY=$(sed -n 's/^GATEWAY_API_KEY=//p' .env)
@@ -112,55 +125,59 @@ curl -sS -i http://127.0.0.1:8787/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -H 'X-Session-ID: evaluation-001' \
   -H 'X-Free-Only: true' \
-  -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"请只回复 OK"}],"max_tokens":128}'
+  -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Reply with OK only."}],"max_tokens":128}'
 
 curl -sS http://127.0.0.1:8787/v1/status -H "Authorization: Bearer $KEY"
 ```
 
-在兼容客户端中将 Base URL 填为 `http://127.0.0.1:8787/v1`，API Key 填网关令牌。可用模型名为 `deepseek-v4.1-flash-1214` 和 `deepseek-flash`，两者走同一渠道池。上游返回的模型名原样保留。设置 `"stream":true` 可用 SSE。支持函数工具调用、结构化输出、思考参数等常用 Chat Completions 字段，具体能力由上游决定。仅支持 `n=1`，请求体上限 16 MiB。网关不开放任意模型、插件、外部路由覆写及管理接口。
+In an OpenAI-compatible client, set the base URL to `http://127.0.0.1:8787/v1` and use your gateway token as the API key. Both `deepseek-v4.1-flash-1214` and `deepseek-flash` route to the same provider pool. The response preserves the model name returned by the provider.
 
-## 让同一任务复用缓存
+Set `"stream":true` for server-sent events (SSE). Common Chat Completions fields such as function calls, structured output, and reasoning parameters depend on provider support. The gateway accepts only `n=1` and limits request bodies to 16 MiB. It does not expose arbitrary models, plugins, client-side routing overrides, or administrative endpoints.
 
-1. 每个任务分配一个稳定且唯一的 `X-Session-ID`，后续回合保持不变并附上原有历史。缺少该头时依次采用 `prompt_cache_key`、截至第一条用户消息的角色与内容摘要。使用相同开场白的不同任务建议显式传 ID。
-2. 固定系统提示、工具定义顺序、示例与历史消息的前缀，把每次变化的内容放在末尾。上游决定是否命中缓存。网关不保存或复用模型答案。
-3. 成功后在内存绑定同一渠道和密钥，每次成功续期 180 分钟，最多 10,000 条绑定。重启清空绑定。原免费渠道忙时优先等 1,500 毫秒，之后可换另一家。故障切换成功后，后续请求沿用新渠道。免费渠道恢复后优先于之前使用的付费渠道。
+## Reuse the prompt cache across turns
 
-### 新会话的选择顺序
+1. Give each task a unique `X-Session-ID`. Keep it stable across turns and include the conversation history. Without this header, the gateway uses `prompt_cache_key` or, if that’s missing, a hash of message roles and contents through the first user message. Set an explicit ID when different tasks share the same opening prompt.
+2. Keep the system prompt, tool order, examples, and shared conversation history unchanged. Put new content at the end. The provider determines whether a request hits its cache. The gateway does not store or reuse model answers.
+3. After a successful request, the gateway binds the session to the same provider and key in memory. Each success renews the binding for 180 minutes. The gateway keeps up to 10,000 bindings and clears them on restart. If the original free provider is busy, the gateway waits up to 1,500 ms before trying another provider. After a successful failover, subsequent requests use the new provider. When free providers become available again, they take priority over a previously used paid provider.
 
-先过滤时段、额度、并发、请求大小和流式能力，再按下表选路。已有会话优先沿用可用的绑定，哪怕后续请求变长或改用流式。任何绑定都不能越过硬性限制。选路依据来自实测数据和当下可用额度，单个请求命中或未命中缓存都不会导致切换。
+### Routing for new sessions
 
-| 新会话类型 | 优先渠道 | 依据 |
+The gateway first checks availability windows, quotas, concurrency, request size, and streaming support. It then applies the preferences below. Existing sessions keep their binding when eligible, even if requests grow or switch to streaming. Hard limits always apply. Routing uses past measurements and current quotas. A single cache hit or miss does not trigger a switch.
+
+| New session | Preferred provider | Reason |
 | --- | --- | --- |
-| 流式 | Openference | 同前缀热样本命中 83.14%。仅流式可用。超长流式请求的下一选择为 Vultr。 |
-| 普通请求，JSON 达 48,000 字节 | Vultr | 4 个并发槽，单独分担大输入，减少 AMD 每日用量。只在新会话或切换时重新选择。 |
-| 普通请求，固定前缀至少 4,096 字节且整个请求不超过 12,000 字节 | OrcaRouter | 先前 2 个热样本合计命中 98.84%。日剩余量大于 20 次时才优先。 |
-| 其余普通请求 | AMD | 可连续复用。五轮实测中第三至第五轮各命中 85.52%。 |
+| Streaming | Openference | Warm requests with the same prefix had an 83.14% cache hit rate. Openference supports streaming only. Vultr is the next choice for large streaming requests. |
+| Non-streaming with a JSON body of at least 48,000 bytes | Vultr | Four concurrent slots let Vultr handle large inputs and conserve AMD’s daily allowance. The gateway reconsiders this preference only for new sessions or on failover. |
+| Non-streaming with a fixed prefix of at least 4,096 bytes and a total request size of at most 12,000 bytes | OrcaRouter | Two warm samples had a combined 98.84% hit rate. OrcaRouter gets priority only when more than 20 requests remain for the day. |
+| Other non-streaming requests | AMD | Supports repeated cache reuse. In a five-turn test, turns three through five each had an 85.52% hit rate. |
 
-- 路由按请求字节数粗分，无法精确推算 token 数。`prefer_long` 适用于达到 `long_request_bytes` 的请求。`prefer_prefix_bytes` 用开头连续的 system、developer 消息内容和工具定义的 JSON 字节数估算可复用前缀。用户输入和后续对话不计入此前缀。
-- 同级按配置顺序选择。若首选不可用，优先尝试其他合格的免费渠道。OrcaRouter 的 `daily_reserve` 为软预留，剩余 20 次时让出新会话优先权，仍可接续会话和接手故障流量。50 次是硬上限，失败也计入。
-- 网关从 AMD 响应头读取每日用量。余额降至 10% 或更低时降低新请求优先级，耗尽则跳过该渠道直至重置。数据是最近一次上游报告的快照，可能落后于最后一次请求。尚未收到可用响应头时，依靠本地限速以及上游 429 和 Retry-After。
-- SandBase 设为 `fallback_only`。常用渠道并发暂满时，最多排队 5 秒等其恢复，再尝试末位备用。若全部常用渠道已进入冷却或当日额度用尽，立即寻找可用备用。SandBase 的 5xx 冷却从 `backoff_seconds` 指定的 30 秒开始，连续失败翻倍至 300 秒。上游指定更长等待时以该值为准。冷却结束只允许一个恢复请求，成功后再放开并发。
+- **Request size.** Routing uses bytes as a rough proxy for token count. `prefer_long` applies at or above `long_request_bytes`. For `prefer_prefix_bytes`, the gateway counts the JSON bytes of the tool definitions and the content of consecutive leading `system` and `developer` messages. It excludes user input and later turns.
+- **Ties and reserves.** Configuration order breaks ties. If the preferred provider is unavailable, the gateway tries other eligible free providers first. OrcaRouter’s `daily_reserve` is a soft reserve. With 20 requests left, it loses priority for new sessions but can still serve bound sessions and failover traffic. The hard limit of 50 attempts includes failures.
+- **AMD daily usage.** The gateway reads usage from AMD response headers. At 10% remaining or less, AMD gets lower priority for new requests. At zero, the gateway skips it until the quota resets. The latest snapshot may lag behind the last request. Until valid headers arrive, the gateway relies on local rate limits, HTTP 429 responses, and `Retry-After`.
+- **SandBase fallback.** SandBase has `fallback_only` enabled. If all regular providers are temporarily busy, the gateway waits up to 5 seconds for a slot before trying a fallback. If all are in cooldown or out of daily quota, it looks for a fallback immediately. On 5xx errors, SandBase’s cooldown starts at 30 seconds (`backoff_seconds`) and doubles on consecutive failures up to 300 seconds. A longer provider-specified delay takes precedence. After cooldown, the gateway allows one trial request and restores normal concurrency on success.
 
-## 渠道与限额
+## Providers and limits
 
-下表为配置起点，活动、模型和账号权限可能变化。额度均按实际发往上游的**尝试次数**预扣，包含失败和切换。网关无法看到同组织的其他应用用量。
+These defaults are a starting point. Promotions, models, and account eligibility can change. The gateway counts **each upstream attempt** against the quota before sending it, including failures and failovers. It cannot see usage from other applications in the same organization.
 
-| 渠道 | 默认限制 | 使用前核对 |
+| Provider | Default limits | What to check before use |
 | --- | --- | --- |
-| [AMD Token Factory](https://amd-aim.github.io/radeon-cloud-docs/zh-cn/api/usage/) | 本地 48 RPM，2 并发 | 当前账号上限 60 RPM、5 pts/日，预留 20% 分钟容量。换账号后用官方用量接口核实并调整。北京时间零点重置。遵守[开发评估条款](https://amd-aim.github.io/radeon-cloud-docs/zh-cn/api/terms/)。 |
-| [SandBase](https://www.sandbase.ai/models/deepseek/deepseek-v4.1-flash-1214-free) | 20 RPM，1 并发，200 次/日 | 末位备用，组织共享，北京时间 08:00 重置。若留 8 次余量可将 daily_requests 调为 192。 |
-| [Vultr](https://api.vultrinference.com/docs/models/deepseek-v4.1-flash-1214%3Afree) | 30 RPM，4 并发 | MXFP4 版本，先确认账号可调用，评测结果按渠道区分。 |
-| [OrcaRouter](https://api.orcarouter.ai/api/free-package/public) | 10 RPM，1 并发，50 次/日 | 零充值档按公开接口取值，北京时间 08:00 重置。上游未公开单次输入上限，本地暂设 12,000 字节，检查账号资格。 |
-| [Openference](https://openference.com/free-ai-api) | 30 RPM，1 并发 | 仅流式。无订阅需至少 1 美元余额。2027-02-01 00:00 UTC 起自动跳过。 |
-| [ModelScope](https://www.modelscope.cn/docs/model-service/API-Inference/limits) | 本地 3 RPM，1 并发 | 默认暂停。仅免费开发体验，消耗魔粒，要求绑定实名认证的阿里云账号。固定 1214 模型，禁用 :auto。 |
-| [DeepSeek 官方](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) | 付费，20 次/日 | 只在所设闲时窗口参与。官方要求的 deepseek-flash 是滚动别名，版本可能变化。 |
-| [OpenRouter / ModelRun](https://openrouter.ai/api/v1/models/deepseek/deepseek-v4.1-flash-1214/endpoints) | 付费，10 次/日 | 指定 modelrun/fp4，禁用 OpenRouter 内部自动切换。 |
+| [AMD Token Factory](https://amd-aim.github.io/radeon-cloud-docs/zh-cn/api/usage/) | 48 requests per minute (RPM) locally, 2 concurrent | The tested account allows 60 RPM and 5 points per day. The local limit leaves 20% of the per-minute capacity in reserve. Check the official usage API and adjust the limits when switching accounts. Points reset at midnight Beijing time. Follow the [development and evaluation terms](https://amd-aim.github.io/radeon-cloud-docs/zh-cn/api/terms/). |
+| [SandBase](https://www.sandbase.ai/models/deepseek/deepseek-v4.1-flash-1214-free) | 20 RPM, 1 concurrent, 200 per day | Last-resort fallback. The organization shares the quota, which resets at 08:00 Beijing time. Set `daily_requests` to 192 to leave 8 requests in reserve. |
+| [Vultr](https://api.vultrinference.com/docs/models/deepseek-v4.1-flash-1214%3Afree) | 30 RPM, 4 concurrent | Uses the MXFP4 version. Confirm that your account has access and report evaluation results separately by provider. |
+| [OrcaRouter](https://api.orcarouter.ai/api/free-package/public) | 10 RPM, 1 concurrent, 50 per day | Limits come from the public API for accounts with no deposits. The quota resets at 08:00 Beijing time. The provider does not publish a per-request input limit, so the gateway currently caps requests at 12,000 bytes. Check account eligibility. |
+| [Openference](https://openference.com/free-ai-api) | 30 RPM, 1 concurrent | Streaming only. Accounts without a subscription need a balance of at least USD 1. The gateway automatically skips this provider starting at 00:00 UTC on 2027-02-01. |
+| [ModelScope](https://www.modelscope.cn/docs/model-service/API-Inference/limits) | 3 RPM locally, 1 concurrent | Disabled by default. For free development trials only. Consumes ModelScope credits and requires a linked, identity-verified Alibaba Cloud account. Pin version 1214 and disable `:auto`. |
+| [DeepSeek (official)](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) | Paid, 20 per day | Available only during the configured off-peak hours. The required `deepseek-flash` alias tracks a rolling version that may change. |
+| [OpenRouter / ModelRun](https://openrouter.ai/api/v1/models/deepseek/deepseek-v4.1-flash-1214/endpoints) | Paid, 10 per day | Pins `modelrun/fp4` and disables automatic failover inside OpenRouter. |
 
-未预设 AI BBS，因 1214 版本的免费调用权限尚未核实。配置中的免费模型要求名称以 `:free` 或 `-free` 结尾。名称检查无法替代服务商的实际报价与账户支出控制。新渠道需支持 OpenAI Chat Completions 及 Bearer 认证，`base_url` 后会追加 `/chat/completions`。每个名称对应一个独立计数池，同一账号的共享额度请勿重复配置。
+AI BBS is absent from the defaults because free access to version 1214 is unverified. Model names in the free tier must end in `:free` or `-free`. Always check the provider’s actual prices and configure account spending limits.
 
-## 设置使用时段和付费兜底
+New providers must support OpenAI Chat Completions and Bearer authentication. The gateway appends `/chat/completions` to `base_url`. Each provider name has its own counters. Avoid configuring the same shared account quota under multiple names.
 
-编辑 `config.json` 顶层的 `timezone` 和 `windows`。例如只在北京时间 23:00 至次日 02:00 接受新请求，保留其余字段并替换这两项。
+## Availability windows and paid fallback
+
+Edit the top-level `timezone` and `windows` fields in `config.json`. To accept new requests only from 23:00 to 02:00 the next day in Beijing, replace those two fields as shown below and keep the rest of the configuration.
 
 ```json
 {
@@ -169,36 +186,36 @@ curl -sS http://127.0.0.1:8787/v1/status -H "Authorization: Bearer $KEY"
 }
 ```
 
-- 顶层控制推理入口。每个 provider 也可以设 `windows`，上游需同时满足两层窗口。按天重复，含开始分钟、排除结束分钟，支持跨午夜和多个时间段。省略为全天，`[]` 表示停用。日限额在 `reset_timezone` 的午夜重置，省略时沿用顶层时区。
-- 窗口关闭后拒绝新请求和新的切换尝试。已经开始的生成允许完成。官方付费渠道预设北京时间 18:00–次日 09:00 和 12:00–14:00，每天相同，未额外放宽周末及节假日。
-- 启用付费需同时设置 `"allow_paid": true` 并填写对应密钥。支持最多两个付费渠道。只填一个即可只启用一家。默认每次最多 4096 个输出 token，请求明确要求更多时跳过该渠道。超时切换也可能发生上游扣费。请求数与输出上限无法保证金额封顶，请在付费平台配置预算。
-- 即使付费已开，调用方也可发送 `X-Free-Only: true` 禁止这次使用付费渠道。AMD 和 ModelScope 使用每日评测额度或魔粒，仍可参与。仅接受完全免费模型时，请留空两家的密钥并核实其他平台的收费策略。
+- The top-level window controls all inference requests. Each provider can also set `windows`. Both windows must be open. Windows repeat daily, include the start minute, and exclude the end minute. You can specify multiple intervals and cross midnight. Omit `windows` for all-day access or set it to `[]` to disable access. Daily quotas reset at midnight in `reset_timezone`, which defaults to the top-level time zone.
+- Once a window closes, the gateway rejects new requests and new failover attempts. Generations already in progress can finish. The official paid DeepSeek provider defaults to 18:00–09:00 the next day and 12:00–14:00 Beijing time every day, including weekends and holidays.
+- To enable paid fallback, set `"allow_paid": true` and supply the corresponding provider keys. The gateway supports up to two paid providers. Supply just one key to enable only that provider. The default output limit is 4,096 tokens per request. The gateway skips a provider if the request explicitly asks for more than its limit. Providers may charge for timed-out attempts even after failover. Request and output limits cannot guarantee a spending cap, so set a budget on each paid platform.
+- Send `X-Free-Only: true` to exclude paid providers for a single request. AMD and ModelScope remain eligible and may consume daily evaluation points or credits. If you require strictly free models, leave both keys blank and check the other providers’ pricing policies.
 
-## 观测与故障处理
+## Monitoring and troubleshooting
 
-| 接口或字段 | 用途 |
+| Endpoint or field | What it tells you |
 | --- | --- |
-| `GET /healthz` | 无需鉴权，仅检查进程。 |
-| `GET /v1/models` | 列出允许的两个别名。除健康检查外都需要 Bearer 令牌。 |
-| `GET /v1/status` | 查看各已加载渠道的时段、滚动分钟用量、当日用量、并发、冷却秒数和进程启动以来的统计。日上限为 0 表示未设本地日限额。 |
-| `X-Gateway-Provider` / `X-Gateway-Tier` | 本次选用的渠道及类别。 |
-| `X-Gateway-Attempts` / `X-Request-ID` | 本次上游尝试次数和网关日志关联 ID。 |
-| `X-Gateway-Sticky` / `X-Gateway-Switched` | 是否沿用绑定，是否偏离已有绑定。新会话两者均为 false。 |
-| `cache_hit_ratio` | 已报告缓存明细的请求中，命中 token 数除以输入 token 数。无可用明细时为 null。兼容 prompt_cache_hit_tokens 与 prompt_tokens_details.cached_tokens。 |
-| `sticky_cache_hit_ratio` | 仅统计复用会话绑定且有缓存明细的请求，按输入 token 加权。与单纯的路由粘性分开计算。 |
-| `daily_remaining` / `daily_reserve` | 本地日剩余次数及软预留。未设次数上限时剩余值为 null。 |
-| `daily_points` | AMD 报告的每日上限、剩余 pts 和重置时间。未取得数据时为 null。 |
-| `consecutive_failures` / `fallback_only` | 触发冷却的连续失败数、是否为末位备用渠道。 |
+| `GET /healthz` | Checks that the process is running. This is the only endpoint that does not require a Bearer token. |
+| `GET /v1/models` | Lists the two supported model aliases. |
+| `GET /v1/status` | Shows whether each provider’s window is open, along with its rolling one-minute usage, daily usage, concurrency, cooldown in seconds, and statistics since startup. A daily limit of 0 means there is no local daily cap. |
+| `X-Gateway-Provider` / `X-Gateway-Tier` | The selected provider and its tier. |
+| `X-Gateway-Attempts` / `X-Request-ID` | The number of upstream attempts and the ID you can use to find the request in gateway logs. |
+| `X-Gateway-Sticky` / `X-Gateway-Switched` | Whether the request reused a binding or switched away from one. Both are `false` for new sessions. |
+| `cache_hit_ratio` | Total cached tokens divided by total input tokens for requests with cache data. Returns `null` when unavailable. Supports both `prompt_cache_hit_tokens` and `prompt_tokens_details.cached_tokens`. |
+| `sticky_cache_hit_ratio` | Input-token-weighted hit rate for requests that reused a session binding and reported cache data. The gateway tracks session stickiness separately. |
+| `daily_remaining` / `daily_reserve` | Remaining local daily requests and the soft reserve. The remaining count is `null` when there is no daily request limit. |
+| `daily_points` | AMD’s reported daily limit, remaining points, and reset time. Returns `null` until data is available. |
+| `consecutive_failures` / `fallback_only` | The number of consecutive failures that triggered cooldown and whether the provider serves only as a last resort. |
 
-- 限流按滚动 60 秒、并发、日额度三项检查。bbolt 在转发前写入计数，写入失败则停止转发。仅支持单实例使用同一状态文件。重启保留配额和冷却，`since_start` 统计清零。
-- 429 进入冷却，遵守 `Retry-After`，连续故障指数退避。超时、5xx、无效密钥、余额不足、渠道输入上限或无效响应可换渠道。每次请求对同一渠道最多尝试一次。普通参数错误直接返回。上游原始报错不会直接返回给客户端。
-- 流式首个有效数据块发出前允许切换。发出后若断流，返回 SSE 错误并结束，避免重复生成或拼接两家答案。单次尝试默认上限 180 秒，流空闲超时 60 秒，长推理可调高。
-- 401 检查网关令牌。403 检查顶层时段。503 表示没有符合条件的渠道、额度已用尽或状态存储异常。查看错误码、`Retry-After` 和状态接口。建议关闭客户端多层自动重试，避免重复计费。
-- 日志按尝试记录渠道、状态、耗时和切换，不记录提示词或密钥。首次接入请用脱敏样本核对实际模型、工具调用、缓存字段和服务商账单。已有生产环境不要直接对公网开放此个人网关。
+- **Rate limits and storage.** The gateway checks a rolling 60-second window, concurrency, and daily quotas. It writes counters to bbolt before forwarding requests and stops forwarding if a write fails. Only one instance can use a given state file. Quotas and cooldowns survive restarts. The `since_start` counters reset.
+- **Retries and failover.** HTTP 429 triggers a cooldown. The gateway honors `Retry-After` and backs off exponentially on consecutive failures. Timeouts, 5xx responses, invalid keys, insufficient balances, provider input limits, and invalid responses can trigger failover. Each request tries a given provider at most once. Ordinary parameter errors return immediately. The gateway keeps raw provider errors out of client responses.
+- **Streaming.** The gateway can switch providers until it sends the first valid chunk. If the stream breaks after that, the gateway sends an SSE error and closes the stream to avoid duplicate generation or mixing two providers’ answers. The default timeout is 180 seconds per attempt, with a 60-second stream idle timeout. Increase these values for longer reasoning tasks.
+- **HTTP errors.** For 401, check the gateway token. For 403, check the top-level availability window. A 503 can indicate that no provider is eligible, quotas are exhausted, or state storage has failed. Check the error code, `Retry-After`, and `/v1/status`. Avoid stacking automatic retries across client layers to reduce the risk of duplicate charges.
+- **Logs and verification.** The gateway logs the provider, status, duration, and any switch for each attempt. It omits prompts and keys. When connecting a provider for the first time, use sanitized examples to verify the actual model, tool calls, cache fields, and billing. Keep this personal gateway off the public internet in production environments.
 
-## 本地开发与测试
+## Local development and testing
 
-Go 1.27.4 或更新版本。直接运行时通过进程环境注入密钥，程序不会自行读取 `.env`。Docker Compose 会自动注入。
+Use Go 1.27.4 or later. When running the binary directly, supply keys through the process environment. The gateway does not load `.env` itself. Docker Compose injects the variables automatically.
 
 ```bash
 go run . -check
@@ -207,24 +224,26 @@ go vet ./...
 go run . -listen 127.0.0.1:8787 -config config.json -state data/quota.db
 ```
 
-`-check` 验证配置并列出加载渠道名，不检查上游密钥。测试使用真实 Bifrost SDK 和本地模拟服务，不消耗推理额度。`TestNightlyAdmission` 将 600 次请求均匀分布在模拟的三小时内，设定 60% 短、30% 中、10% 长且每次独立。按默认配置模拟普通请求，360 次短请求分配给 AMD，240 次中长请求分配给 Vultr。该测试只检查本地准入逻辑，未模拟真实延迟、积分、缓存、上游拒绝或其他任务的用量。
+The `-check` flag validates the configuration and lists loaded providers without testing their keys. The default tests use the real Bifrost SDK with local mock services and consume no inference quota.
 
-### 自行复测免费渠道
+`TestNightlyAdmission` spreads 600 independent requests evenly over three simulated hours. The mix is 60% short, 30% medium, and 10% long. For non-streaming requests with the default configuration, AMD receives 360 short requests and Vultr receives 240 medium and long requests. The test covers local admission decisions only. It does not simulate real latency, points, caching, provider rejections, or usage by other tasks.
 
-以下集成测试会消耗真实免费额度或 AMD 免费每日额度，默认跳过。用 Go 在网关所在目录运行，提前通过进程环境提供上游密钥。先停掉占用同一 `data/quota.db` 的进程，确保使用相同的配额文件。Docker 的命名卷与宿主机的 `data` 目录相互独立。若启用了 `allow_paid`，测试会拒绝运行。
+### Run live tests against free providers
+
+**These optional integration tests consume real free-tier quota or AMD daily evaluation points.** The default test run skips them. Run them with Go from the gateway directory after setting provider keys in the process environment. Stop any process using the same `data/quota.db` first so the tests can reuse that quota file. Docker’s named volume is separate from the host’s `data` directory. The tests refuse to run when `allow_paid` is enabled.
 
 ```bash
 FREE_DS_LIVE=1 go test -v -count=1 -run '^TestLiveFree$' .
 FREE_DS_ONLY=sandbase FREE_DS_LIVE_429=1 go test -v -count=1 -run '^TestLive429$' .
 ```
 
-- 第一条命令逐一隔离有密钥且在渠道时段内的免费和评测渠道。每家最多 3 次，固定合成前缀、变换末尾问题，间隔 5 秒。最后一次使用流式，纯流式渠道全程流式。可设 `FREE_DS_STREAM=1` 强制全程流式。每次最多输出 96 token。若只想测一家，可加 `FREE_DS_ONLY=amd` 等。
-- 查看每次的 `input`、`hit` 和 `sticky`。热缓存命中率取第二、三次可观察样本的命中 token 合计除以对应输入合计。未报告缓存数的样本不参与计算。三个请求只用于验证行为，不能代表长期表现。
-- 有两家及以上成功时，测试会临时降低第一家的本地 RPM 上限，尝试让同一会话通过另一家真实上游完成一次流式请求。这不会修改配置文件。
-- 第二条命令在本地模拟一个返回 HTTP 429 和 Retry-After 的首选渠道，再向指定的免费渠道发一次真实流式请求。仅模拟端点使用占位凭据。真实上游的额度与限流照常生效，不需要主动打满额度。
+- The first command tests each free or evaluation provider in isolation if it has a key and its availability window is open. It makes up to three requests per provider, five seconds apart, with a fixed synthetic prefix and a different final question. The last request uses streaming. Streaming-only providers stream every request. Set `FREE_DS_STREAM=1` to force streaming throughout or `FREE_DS_ONLY=amd` to test just AMD. Each response is limited to 96 tokens.
+- Check `input`, `hit`, and `sticky` for each request. To calculate the warm-cache hit rate, divide the total cached tokens from requests two and three by their total input tokens. Exclude requests without cache data from both totals. Three requests can verify behavior but cannot predict long-term performance.
+- If at least two providers succeed, the test temporarily lowers the first provider’s local RPM limit and tries a streaming request in the same session through another live provider. The configuration file stays unchanged.
+- The second command simulates a preferred provider that returns HTTP 429 with `Retry-After`, then sends one real streaming request to the selected free provider. Only the local mock uses placeholder credentials. Normal limits and quotas apply to the live provider. You can verify failover without exhausting its quota.
 
-### 运行配置
+### Runtime configuration
 
-此版本的 `config.json` 与 `config.live.json` 初始内容一致，默认关闭付费、暂停魔搭，不接入 77AI。源码版 Compose 默认读取前者。若已单独修改后者，在 `.env` 设置 `GATEWAY_CONFIG=config.live.json` 后执行 `docker compose up -d --force-recreate`。直接启动时以 `-config` 指定所需文件。两份配置都不包含密钥。
+This version ships with identical `config.json` and `config.live.json` files. Both disable paid providers and ModelScope, omit 77AI, and contain no keys. The source-build Compose file reads `config.json` by default. If you customized `config.live.json` separately, set `GATEWAY_CONFIG=config.live.json` in `.env` and run `docker compose up -d --force-recreate`. When starting the binary directly, select a file with `-config`.
 
-OrcaRouter 免费档已通过普通、流式和限流切换测试。如果遇到 `429 err_free_access_denied`，请在创建该密钥的工作区所有者账号下打开「设置 → 账户 → 账号关联」，核对已绑定的 GitHub 账号是否满足[免费资格要求](https://docs.orcarouter.ai/zh/routing/free-models)。等待限流窗口重置无法解决资格问题。该渠道在本配置中只接收不超过 12,000 字节的请求，单次提示词仍须符合服务商限制。
+OrcaRouter’s free tier passed non-streaming, streaming, and rate-limit failover tests. If you receive `429 err_free_access_denied`, sign in as the owner of the workspace that created the key. Open **Settings → Account → Linked accounts** and check whether the linked GitHub account meets the [free-tier eligibility requirements](https://docs.orcarouter.ai/zh/routing/free-models). Waiting for the rate limit to reset won’t resolve an eligibility issue. The gateway sends requests to OrcaRouter only if they are 12,000 bytes or smaller. Each prompt must also meet the provider’s limits.
