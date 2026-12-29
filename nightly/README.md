@@ -12,8 +12,9 @@ Autumn-27/ARTEX mainline):
    `eval_front` / `eval_back` isolation, an SUT reverse proxy with structured
    JSON decision logs, OWASP Juice Shop as the target, and an automated
    evaluator that verifies ground truth via Juice Shop's `/api/Challenges`.
-5. Run daily as a GitHub Actions workflow and publish JSON/Markdown/JSONL
-   reports and raw SUT logs as artifacts.
+5. Run daily as a GitHub Actions workflow and publish a strict public-safe
+   JSON/HTML report bundle as a short-lived artifact, plus long-lived public
+   summaries and per-run detail on GitHub Pages.
 
 ## Topology
 
@@ -309,15 +310,16 @@ State dimensions are kept separate:
 Local test commands:
 
 ```bash
-python3 nightly/public_report.py validate --artifact-dir /path/to/run
+# raw run dir -> public-safe bundle (summary.json + detailed-report.json + index.html)
 python3 nightly/public_report.py project --run-dir /path/to/run --out-dir /tmp/public \
   --workflow-run-id 123 --run-attempt 1 --event schedule --repository owner/repo
-python3 nightly/public_report.py archive --artifact-dir /path/to/run \
+python3 nightly/public_report.py validate --artifact-dir /tmp/public
+python3 nightly/public_report.py archive --artifact-dir /tmp/public \
   --reports-dir /tmp/reports-worktree --workflow-run-id 123 --run-attempt 1 \
-  --event schedule --repository owner/repo --exit-code 4 \
-  --workflow-conclusion failure --run-id <evaluation-run-id>
+  --event schedule --repository owner/repo --started-at 2026-12-29T04:00:00Z
 python3 nightly/public_report.py build-site --reports-dir /tmp/reports-worktree \
-  --out-site /tmp/site --summary-md /tmp/step-summary.md
+  --out-site /tmp/site --summary-md /tmp/step-summary.md \
+  --focus-history-path history/v1/2026/12/gh-123-1-1.json
 ```
 
 ## Local run
@@ -409,5 +411,6 @@ Configure repository Actions secrets for at least one upstream provider:
 `OPENROUTER_API_KEY`. The workflow generates ephemeral gateway/admin/PostgreSQL
 secrets per run and writes them only to a mode-0600 `.env`; it never prints them.
 The one-time ARTEX setup token is written only to the internal shared log and is
-redacted from container logs. Artifacts are uploaded from `nightly-reports/` for
-30 days.
+redacted from container logs. The 30-day Actions artifact is generated from the
+public allowlist into `nightly-public/` (`summary.json`, `detailed-report.json`,
+`index.html`); raw evaluation directories and raw logs are never uploaded.
