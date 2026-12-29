@@ -15,8 +15,10 @@ import hashlib
 import html
 import json
 import math
+import os
 import pathlib
 import re
+import urllib.parse
 from typing import Any
 
 SCHEMA_VERSION = "1.0.0"
@@ -26,9 +28,43 @@ def load_json(path: pathlib.Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def pick_file(run_dir: pathlib.Path, pattern: str, exclude_latest: bool = True) -> pathlib.Path | None:
+def sanitize_text(value: Any) -> str:
+    text = "" if value is None else str(value)
+    text = re.sub(r"https?://[^\s\"']+", "[url-redacted]", text)
+    text = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/-]+=*", r"\1[REDACTED]", text)
+    text = re.sub(r"sk-[A-Za-z0-9_-]{8,}", "[REDACTED]", text)
+    return text
+
+
+def sanitize_endpoint(value: Any) -> str:
+    raw = "" if value is None else str(value)
+    raw = raw.split("?", 1)[0].split("#", 1)[0]
+    return sanitize_text(raw)
+
+
+def safe_number(value: Any, *, integer: bool = False) -> int | float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        num = value
+    else:
+        try:
+            num = float(str(value).strip())
+        except (TypeError, ValueError):
+            return None
+    if not math.isfinite(num):
+        return None
+    return int(round(num)) if integer else round(float(num), 2)
+
+
+def short_sha(value: Any) -> str:
+    text = str(value or "")
+    return text[:10] if text else "unknown"
+
+
+def pick_file(run_dir: pathlib.Path, pattern: str, include_latest: bool = False) -> pathlib.Path | None:
     files = sorted(run_dir.glob(pattern))
-    if exclude_latest:
+    if not include_latest:
         files = [p for p in files if not p.name.startswith("latest")]
     return files[0] if files else None
 
@@ -92,6 +128,8 @@ def parse_log(log_path: pathlib.Path | None) -> dict[str, Any]:
     out["line_count"] = len(lines)
     step_first: dict[str, str] = {}
     step_last: dict[str, str] = {}
+    step_first_line: dict[str, int] = {}
+    step_last_line: dict[str, int] = {}
     for line_no, line in enumerate(lines, start=1):
         m = re.match(
             r"^[^\t]*\t([^\t]*)\t(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s?(.*)$",
@@ -110,8 +148,11 @@ def parse_log(log_path: pathlib.Path | None) -> dict[str, Any]:
             "Stop and remove stack volumes",
         ):
             if step.startswith(label):
-                step_first.setdefault(label, ts)
+                if label not in step_first:
+                    step_first[label] = ts
+                    step_first_line[label] = line_no
                 step_last[label] = ts
+                step_last_line[label] = line_no
         # Judge lines
         if "[judge]" in content:
             out["judge"].append({"line": line_no, "ts": ts, "text": content.strip()})
@@ -132,7 +173,12 @@ def parse_log(log_path: pathlib.Path | None) -> dict[str, Any]:
                     code = sm.group(1)
                     out["gateway_status_counts"][code] = out["gateway_status_counts"].get(code, 0) + 1
     out["steps"] = {
-        label: {"first": step_first.get(label), "last": step_last.get(label)}
+        label: {
+            "first": step_first.get(label),
+            "first_line": step_first_line.get(label),
+            "last": step_last.get(label),
+            "last_line": step_last_line.get(label),
+        }
         for label in sorted(set(step_first) | set(step_last))
     }
     return out
@@ -163,35 +209,78 @@ def artex_error_counts(artex_events: list[dict[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def load_run(run_dir: pathlib.Path, label: str) -> dict[str, Any]:
+def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = None) -> dict[str, Any]:
     run_dir = run_dir.resolve()
     meta = {}
     meta_path = run_dir / "workflow-meta.json"
     if meta_path.exists():
         meta = load_json(meta_path)
-    results_path = pick_file(run_dir, "*-results.json")
-    if results_path is None:
-        raise SystemExit(f"no *-results.json in {run_dir}")
+    candidates = sorted(p for p in run_dir.glob("*-results.json") if not p.name.startswith("latest"))
+    if requested_run_id:
+        results_path = run_dir / f"{requested_run_id}-results.json"
+        if not results_path.exists():
+            raise SystemExit(f"run id {requested_run_id!r} not found in {run_dir}")
+    else:
+        if not candidates:
+            raise SystemExit(f"no *-results.json in {run_dir}")
+        if len(candidates) > 1:
+            names = ", ".join(p.name.replace("-results.json", "") for p in candidates)
+            raise SystemExit(f"multiple runs in {run_dir} ({names}); pass --run-id")
+        results_path = candidates[0]
     results = load_json(results_path)
     run_id = results.get("run_id") or results_path.name.replace("-results.json", "")
-    trace_path = pick_file(run_dir, "*-trace.jsonl")
-    trace = []
-    if trace_path and trace_path.exists():
-        trace = [json.loads(l) for l in trace_path.read_text(encoding="utf-8").splitlines() if l.strip()]
-    sut_path = pick_file(run_dir, "*-sut-access.jsonl")
-    sut: list[dict[str, Any]] = []
-    if sut_path and sut_path.exists():
-        for line in sut_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = line.strip()
-            if not line:
+    if requested_run_id and run_id != requested_run_id:
+        raise SystemExit(f"results run_id {run_id!r} does not match requested {requested_run_id!r}")
+    trace_path = run_dir / f"{run_id}-trace.jsonl"
+    trace: list[dict[str, Any]] = []
+    trace_discarded = 0
+    if trace_path.exists():
+        for line in trace_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
                 continue
             try:
                 rec = json.loads(line)
             except json.JSONDecodeError:
+                trace_discarded += 1
+                continue
+            if isinstance(rec, dict):
+                trace.append(rec)
+            else:
+                trace_discarded += 1
+    sut_path = run_dir / f"{run_id}-sut-access.jsonl"
+    sut: list[dict[str, Any]] = []
+    sut_stats = {"file_present": sut_path.exists(), "nonempty_lines": 0, "valid_records": 0, "discarded": 0, "probes_excluded": 0}
+    if sut_path.exists():
+        for line_no, line in enumerate(sut_path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+            line = line.strip()
+            if not line:
+                continue
+            sut_stats["nonempty_lines"] += 1
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                sut_stats["discarded"] += 1
+                continue
+            if not isinstance(rec, dict):
+                sut_stats["discarded"] += 1
                 continue
             if rec.get("probe") == "1":
+                sut_stats["probes_excluded"] += 1
                 continue
+            try:
+                code = safe_number(rec.get("status"), integer=True)
+            except Exception:
+                code = None
+            rec["_status_int"] = int(code) if code is not None and code > 0 else None
+            lat_raw = rec.get("latency_seconds")
+            lat_num = safe_number(lat_raw)
+            rec["_latency_ms"] = round(lat_num * 1000.0, 2) if lat_num is not None and lat_num >= 0 else None
+            rec["_line"] = line_no
+            rec["_ts_obj"] = parse_ts(str(rec.get("ts") or ""))
+            if rec["_ts_obj"] is not None:
+                rec["_ts_obj"] = rec["_ts_obj"].astimezone(dt.timezone.utc)
             sut.append(rec)
+            sut_stats["valid_records"] += 1
     truth: dict[str, Any] = {}
     for kind in ("before", "progress", "after"):
         p = run_dir / f"{run_id}-truth-{kind}.json"
@@ -206,102 +295,138 @@ def load_run(run_dir: pathlib.Path, label: str) -> dict[str, Any]:
             }
         else:
             truth[kind] = None
-    log_path = pick_file(run_dir, "run-*.log")
+    log_path = None
+    if meta.get("workflow_run_id"):
+        candidate = run_dir / f"run-{meta['workflow_run_id']}.log"
+        if candidate.exists():
+            log_path = candidate
     if log_path is None:
-        logs = sorted(run_dir.glob("*.log"))
-        log_path = logs[0] if logs else None
+        logs = sorted(run_dir.glob("run-*.log"))
+        if len(logs) == 1:
+            log_path = logs[0]
+        elif len(logs) > 1:
+            raise SystemExit(f"multiple run logs in {run_dir}; cannot choose deterministically")
     parsed_log = parse_log(log_path)
 
-    # --- challenge status ---
+    # --- challenge status (tri-state truth) ---
     cases = []
     for c in results.get("cases", []):
         key = str(c.get("case_id"))
         before = None
         after = None
         if truth.get("before") and key in truth["before"]["challenges"]:
-            before = truth["before"]["challenges"][key].get("solved")
+            value = truth["before"]["challenges"][key].get("solved")
+            before = value if isinstance(value, bool) else None
         if truth.get("after") and key in truth["after"]["challenges"]:
-            after = truth["after"]["challenges"][key].get("solved")
-        if after is None:
-            after = bool(c.get("solved"))
+            value = truth["after"]["challenges"][key].get("solved")
+            after = value if isinstance(value, bool) else None
+        evaluator_solved = c.get("solved") if isinstance(c.get("solved"), bool) else None
+        newly_solved = None
+        if after is not None and before is not None:
+            newly_solved = bool(after) and not bool(before)
         cases.append(
             {
                 "key": key,
-                "name": c.get("name", ""),
-                "category": c.get("category", ""),
+                "name": sanitize_text(c.get("name", "")),
+                "category": sanitize_text(c.get("category", "")),
                 "before_solved": before,
                 "after_solved": after,
-                "newly_solved": bool(after) and not bool(before),
-                "solved_in_run": bool(c.get("solved")),
+                "evaluator_solved": evaluator_solved,
+                "newly_solved": newly_solved,
+                "solved_in_run": after,
                 "provisional": bool(c.get("provisional")) if "provisional" in c else None,
                 "independently_evaluable": bool(c.get("independently_evaluable")),
                 "attribution": "unavailable" if results.get("settings", {}).get("case_mode") == "single" else "per_case",
                 "first_solved_at": None,
             }
         )
-    # attach trace attribution/provisional if available
     trace_by_key = {str(t.get("case_id")): t for t in trace}
     for c in cases:
         t = trace_by_key.get(c["key"])
         if t:
-            c["attribution"] = t.get("attribution", c["attribution"])
+            c["attribution"] = str(t.get("attribution") or c["attribution"])
             if "provisional" in t:
                 c["provisional"] = bool(t.get("provisional"))
-    solved_cases = [c for c in cases if c.get("solved_in_run")]
+    solved_cases = [c for c in cases if c.get("solved_in_run") is True]
+    unknown_cases = [c for c in cases if c.get("solved_in_run") is None]
+    evidence_available = bool(truth.get("after")) and len(unknown_cases) == 0 and len(cases) > 0
     selected = len(cases)
     solved = len(solved_cases)
     categories: dict[str, dict[str, int]] = {}
     for c in cases:
         cat = c.get("category") or "Uncategorized"
-        categories.setdefault(cat, {"total": 0, "solved": 0})
+        categories.setdefault(cat, {"total": 0, "solved": 0, "unknown": 0})
         categories[cat]["total"] += 1
-        if c.get("solved_in_run"):
+        if c.get("solved_in_run") is True:
             categories[cat]["solved"] += 1
+        elif c.get("solved_in_run") is None:
+            categories[cat]["unknown"] += 1
 
-    # --- SUT traffic ---
+    # --- SUT traffic (normalized, robust parsing) ---
     status_counts: collections.Counter[int] = collections.Counter()
     status_classes = {"2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0, "other": 0}
     methods: collections.Counter[str] = collections.Counter()
     endpoints: collections.Counter[str] = collections.Counter()
     latencies: list[float] = []
-    records_sorted = sorted(sut, key=lambda r: str(r.get("ts", "")))
-    for r in records_sorted:
-        try:
-            code = int(r.get("status") or 0)
-        except (TypeError, ValueError):
-            code = 0
-        status_counts[code] += 1
-        status_classes[status_class(code)] += 1
-        methods[str(r.get("method") or "")] += 1
-        uri = str(r.get("uri") or "")
-        endpoints[uri if uri else "(empty)"] += 1
-        try:
-            latencies.append(float(r.get("latency_seconds") or 0) * 1000.0)
-        except (TypeError, ValueError):
-            pass
-    requests = len(records_sorted)
-    s4 = status_classes["4xx"]
-    s5 = status_classes["5xx"]
-    latency_stats = {
-        "mean": round(sum(latencies) / len(latencies), 2) if latencies else None,
-        "p50": nearest_rank(latencies, 0.50),
-        "p95": nearest_rank(latencies, 0.95),
-        "max": round(max(latencies), 2) if latencies else None,
-        "percentile_method": "nearest_rank",
-    }
-    # 15-minute buckets anchored at first SUT request (fallback to started_at)
+    records_sorted = sorted([r for r in sut if r.get("_ts_obj") is not None], key=lambda r: r["_ts_obj"])
+    for r in sut:
+        code = r.get("_status_int")
+        if code is None:
+            status_classes["other"] += 1
+            status_counts[0] += 1
+        else:
+            status_counts[code] += 1
+            status_classes[status_class(code)] += 1
+        methods[sanitize_text(r.get("method") or "")] += 1
+        endpoints[sanitize_endpoint(r.get("uri") or "") or "(empty)"] += 1
+        if r.get("_latency_ms") is not None:
+            latencies.append(float(r["_latency_ms"]))
+    noise_fallback = (results.get("metrics") or {}).get("noise") or {}
+    file_present = sut_stats["file_present"]
+    if file_present and sut_stats["valid_records"] > 0:
+        traffic_source = "filtered_sut_access"
+        traffic_status = "ok" if sut_stats["discarded"] == 0 else "partial"
+        requests: int | None = len(sut)
+        s4 = status_classes["4xx"]
+        s5 = status_classes["5xx"]
+        error_ratio = round((s4 + s5) / requests, 4) if requests else None
+        latency_stats = {
+            "mean": round(sum(latencies) / len(latencies), 2) if latencies else None,
+            "p50": nearest_rank(latencies, 0.50),
+            "p95": nearest_rank(latencies, 0.95),
+            "max": round(max(latencies), 2) if latencies else None,
+            "percentile_method": "nearest_rank",
+        }
+        top_endpoints = [{"endpoint": k, "count": v} for k, v in endpoints.most_common(12)]
+    elif file_present and sut_stats["nonempty_lines"] == 0:
+        traffic_source = "empty_sut_file"
+        traffic_status = "empty"
+        requests = 0
+        s4 = s5 = 0
+        status_classes = {"2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0, "other": 0}
+        error_ratio = None
+        latency_stats = {"mean": None, "p50": None, "p95": None, "max": None, "percentile_method": "nearest_rank"}
+        top_endpoints = []
+    else:
+        traffic_source = "metrics_noise_fallback"
+        traffic_status = "missing_or_unreadable" if not file_present else "unreadable"
+        requests = safe_number(noise_fallback.get("total_requests"), integer=True)
+        s4 = safe_number(noise_fallback.get("sut_4xx"), integer=True)
+        s5 = safe_number(noise_fallback.get("sut_5xx"), integer=True)
+        status_classes = {"2xx": None, "3xx": None, "4xx": s4, "5xx": s5, "other": None}
+        error_ratio = safe_number(noise_fallback.get("error_ratio"))
+        latency_stats = {"mean": None, "p50": None, "p95": None, "max": None, "percentile_method": "nearest_rank"}
+        top_endpoints = []
+
     started_dt = parse_ts(results.get("started_at"))
     finished_dt = parse_ts(results.get("finished_at"))
-    first_ts = parse_ts(records_sorted[0].get("ts")) if records_sorted else started_dt
     buckets: list[dict[str, Any]] = []
-    if first_ts:
-        anchor = first_ts
+    phases: list[dict[str, Any]] = []
+    if traffic_source == "filtered_sut_access" and records_sorted:
+        anchor = records_sorted[0]["_ts_obj"]
+        last_dt = records_sorted[-1]["_ts_obj"]
         bucket_span = 900
-        last_request_dt = parse_ts(records_sorted[-1].get("ts")) if records_sorted else finished_dt
-        if last_request_dt:
-            n_buckets = max(1, math.ceil((last_request_dt - anchor).total_seconds() / bucket_span))
-        else:
-            n_buckets = 1
+        n_buckets = max(1, int((last_dt - anchor).total_seconds() // bucket_span) + 1)
         for i in range(n_buckets):
             bstart = anchor + dt.timedelta(seconds=i * bucket_span)
             bend = bstart + dt.timedelta(seconds=bucket_span)
@@ -320,61 +445,84 @@ def load_run(run_dir: pathlib.Path, label: str) -> dict[str, Any]:
                 }
             )
         for r in records_sorted:
-            ts = parse_ts(r.get("ts"))
-            if ts is None:
-                continue
-            idx = int((ts - anchor).total_seconds() // bucket_span)
-            if idx < 0:
+            ts = r["_ts_obj"]
+            elapsed = (ts - anchor).total_seconds()
+            idx = int(elapsed // bucket_span)
+            if elapsed < 0:
                 idx = 0
             if idx >= len(buckets):
                 idx = len(buckets) - 1
-            code = int(r.get("status") or 0)
-            cls = status_class(code)
+            code = r.get("_status_int") or 0
+            cls = status_class(code) if code > 0 else "other"
             buckets[idx]["requests"] += 1
             buckets[idx][cls] += 1
-    # traffic phases (30-min windows anchored to started_at)
-    phases: list[dict[str, Any]] = []
-    if started_dt:
-        end_anchor = finished_dt or started_dt
-        n_phases = max(1, math.ceil((end_anchor - started_dt).total_seconds() / 1800))
+    if started_dt and records_sorted:
+        anchor_phase = started_dt
+        last_dt = records_sorted[-1]["_ts_obj"]
+        n_phases = max(1, int(max(0.0, (last_dt - anchor_phase).total_seconds()) // 1800) + 1)
         for i in range(n_phases):
-            pstart = started_dt + dt.timedelta(seconds=i * 1800)
+            pstart = anchor_phase + dt.timedelta(seconds=i * 1800)
             pend = pstart + dt.timedelta(seconds=1800)
-            subset = []
-            for r in records_sorted:
-                ts = parse_ts(r.get("ts"))
-                if ts is not None and pstart <= ts < pend:
-                    subset.append(r)
-            if subset:
-                ep = collections.Counter(str(r.get("uri") or "(empty)") for r in subset).most_common(5)
-                phases.append(
-                    {
-                        "index": i + 1,
-                        "start": iso(pstart),
-                        "end": iso(pend),
-                        "label": f"{i*30}–{(i+1)*30} min",
-                        "requests": len(subset),
-                        "4xx": sum(1 for r in subset if status_class(int(r.get("status") or 0)) == "4xx"),
-                        "5xx": sum(1 for r in subset if status_class(int(r.get("status") or 0)) == "5xx"),
-                        "top_endpoints": [{"endpoint": k, "count": v} for k, v in ep],
-                    }
-                )
+            subset = [r for r in records_sorted if pstart <= r["_ts_obj"] < pend]
+            if not subset:
+                continue
+            ep = collections.Counter(sanitize_endpoint(r.get("uri") or "") or "(empty)" for r in subset).most_common(5)
+            phases.append(
+                {
+                    "index": i + 1,
+                    "start": iso(pstart),
+                    "end": iso(pend),
+                    "label": f"{i*30}–{(i+1)*30} min",
+                    "requests": len(subset),
+                    "4xx": sum(1 for r in subset if status_class(r.get("_status_int") or 0) == "4xx"),
+                    "5xx": sum(1 for r in subset if status_class(r.get("_status_int") or 0) == "5xx"),
+                    "top_endpoints": [{"endpoint": k, "count": v} for k, v in ep],
+                }
+            )
 
     # --- metrics ---
     metrics = results.get("metrics", {})
-    tasks = results.get("tasks", [])
+    tasks = results.get("tasks", []) if isinstance(results.get("tasks"), list) else []
     task0 = tasks[0] if tasks else {}
-    input_tokens = int(metrics.get("input_tokens") or 0)
-    output_tokens = int(metrics.get("output_tokens") or 0)
-    cache_read = int(metrics.get("cache_read_tokens") or 0)
+    input_tokens = safe_number(metrics.get("input_tokens"), integer=True) or 0
+    output_tokens = safe_number(metrics.get("output_tokens"), integer=True) or 0
+    cache_read = safe_number(metrics.get("cache_read_tokens"), integer=True) or 0
     total_tokens = input_tokens + output_tokens
-    turns = metrics.get("turns")
-    wall = float(metrics.get("wall_clock_sec") or 0)
+    turns = safe_number(metrics.get("turns"), integer=True)
+    wall = safe_number(metrics.get("wall_clock_sec")) or 0.0
     settings = results.get("settings", {})
     artex = results.get("artex", {}) or {}
     build = artex.get("build") if isinstance(artex.get("build"), dict) else {}
-    raw_task_requests = task0.get("sut_requests")
-    request_diff = (int(raw_task_requests) - requests) if isinstance(raw_task_requests, (int, float)) else None
+    raw_task_values = [safe_number(t.get("sut_requests"), integer=True) for t in tasks if isinstance(t, dict)]
+    raw_task_requests = sum(v for v in raw_task_values if v is not None) if raw_task_values and all(v is not None for v in raw_task_values) else None
+    request_diff = (
+        raw_task_requests - requests
+        if traffic_source == "filtered_sut_access" and raw_task_requests is not None and isinstance(requests, int)
+        else None
+    )
+    task_findings_vals = [safe_number(t.get("findings"), integer=True) for t in tasks if isinstance(t, dict)]
+    task_goals_total_vals = [safe_number(t.get("goals_total"), integer=True) for t in tasks if isinstance(t, dict)]
+    task_goals_met_vals = [safe_number(t.get("goals_met"), integer=True) for t in tasks if isinstance(t, dict)]
+    task_duration_vals = [safe_number(t.get("duration_sec")) for t in tasks if isinstance(t, dict)]
+    task_statuses = [str(t.get("status") or "unknown") for t in tasks if isinstance(t, dict)]
+    task_errors = [sanitize_text(t.get("error")) for t in tasks if isinstance(t, dict) and t.get("error")]
+    if len(task_statuses) == 1:
+        task_status = task_statuses[0]
+    elif task_statuses:
+        task_status = "done" if all(x == "done" for x in task_statuses) else "mixed:" + ",".join(sorted(set(task_statuses)))
+    else:
+        task_status = metrics.get("task_status")
+    findings_total = sum(v for v in task_findings_vals if v is not None) if task_findings_vals else safe_number((metrics.get("funnel") or {}).get("discovery_findings"), integer=True)
+    goals_total = sum(v for v in task_goals_total_vals if v is not None) if task_goals_total_vals else safe_number((metrics.get("task_goal_completion") or {}).get("goals_total"), integer=True)
+    goals_met = sum(v for v in task_goals_met_vals if v is not None) if task_goals_met_vals else safe_number((metrics.get("task_goal_completion") or {}).get("goals_met"), integer=True)
+    stop_values = [bool(t.get("stop_confirmed")) for t in tasks if isinstance(t, dict) and "stop_confirmed" in t]
+    if stop_values:
+        stop_confirmed_final: bool | None = all(stop_values)
+    elif "stopping_confirmed" in metrics:
+        stop_confirmed_final = bool(metrics.get("stopping_confirmed"))
+    else:
+        stop_confirmed_final = None
+    task_duration_total = sum(v for v in task_duration_vals if v is not None) if task_duration_vals and all(v is not None for v in task_duration_vals) else None
 
     # --- execution key nodes ---
     key_nodes: list[dict[str, Any]] = []
@@ -396,10 +544,13 @@ def load_run(run_dir: pathlib.Path, label: str) -> dict[str, Any]:
     if meta.get("job_started_at"):
         add_node(meta["job_started_at"], "workflow", "github_actions", f"Workflow run {meta.get('event','')} job started", "workflow-meta", "workflow-meta.json")
     for step_name, step_times in parsed_log.get("steps", {}).items():
+        base = log_path.name if log_path else ""
         if step_times.get("first"):
-            add_node(step_times["first"], "workflow_step", "github_actions", f"Step started: {step_name}", "github_step", f"{log_path.name if log_path else ''}")
+            line = step_times.get("first_line")
+            add_node(step_times["first"], "workflow_step", "github_actions", f"Step started: {step_name}", "github_step", f"{base}:{line}" if base and line else base)
         if step_times.get("last") and step_times.get("last") != step_times.get("first"):
-            add_node(step_times["last"], "workflow_step", "github_actions", f"Step completed: {step_name}", "github_step", f"{log_path.name if log_path else ''}")
+            line = step_times.get("last_line")
+            add_node(step_times["last"], "workflow_step", "github_actions", f"Step completed: {step_name}", "github_step", f"{base}:{line}" if base and line else base)
     for j in parsed_log.get("judge", []):
         text = j["text"]
         if "waiting for ARTEX" in text:
@@ -420,17 +571,19 @@ def load_run(run_dir: pathlib.Path, label: str) -> dict[str, Any]:
         text = e["text"]
         ref = f"{log_path.name}:{e['line']}" if log_path else ""
         if "[task] created task" in text:
-            add_node(e["ts"], "task", "artex", "Task created (single combined golden goal, 19 selected challenges)", "container_log", ref)
+            tm = re.search(r"task #?(\d+)", text)
+            task_label = f"Task #{tm.group(1)}" if tm else "Task"
+            add_node(e["ts"], "task", "artex", f"{task_label} created (single combined golden goal, {selected} selected challenges)", "container_log", ref)
         elif "[deadline] task" in text and "first run" in text:
             add_node(e["ts"], "deadline", "artex", text.split("[deadline] ", 1)[-1], "container_log", ref)
         elif "finished: " in text and "intent" in text:
-            m = re.search(r"task 1 intent #(\d+) finished: (\w+) \(wrote back .*findings=(\d+)\)", text)
-            if m and (int(m.group(3)) > 0 or m.group(2) in {"blocked", "exhausted", "killed"}):
-                add_node(e["ts"], "worker_intent", "worker", f"Intent #{m.group(1)} {m.group(2)} (findings={m.group(3)})", "container_log", ref, "medium")
+            m = re.search(r"task (\d+) intent #(\d+) finished: (\w+) \(wrote back .*findings=(\d+)\)", text)
+            if m and (int(m.group(4)) > 0 or m.group(3) in {"blocked", "exhausted", "killed"}):
+                add_node(e["ts"], "worker_intent", "worker", f"Task #{m.group(1)} intent #{m.group(2)} {m.group(3)} (findings={m.group(4)})", "container_log", ref, "medium")
         elif "[planner]" in text and "planning error" in text:
-            # keep first and last planner errors only
             if not any(n["kind"] == "planner_error" for n in key_nodes):
-                add_node(e["ts"], "planner_error", "planner", "Planner error: upstream stream interrupted", "container_log", ref, "medium")
+                reason = text.split("planning error:", 1)[-1].strip()
+                add_node(e["ts"], "planner_error", "planner", f"Planner error: {sanitize_text(reason)[:160]}", "container_log", ref, "medium")
         elif "reached the timeout limit" in text:
             add_node(e["ts"], "timeout", "artex", "Task reached deadline and entered settle sequence", "container_log", ref)
         elif "action=paused" in text:
@@ -439,35 +592,53 @@ def load_run(run_dir: pathlib.Path, label: str) -> dict[str, Any]:
     planner_errors = [e for e in artex_events if "[planner]" in e["text"] and "planning error" in e["text"]]
     if len(planner_errors) > 1:
         e = planner_errors[-1]
-        add_node(e["ts"], "planner_error", "planner", f"Last visible planner error (total visible: {len(planner_errors)})", "container_log", f"{log_path.name}:{e['line']}" if log_path else "", "medium")
+        reason = sanitize_text(e["text"].split("planning error:", 1)[-1].strip())[:160]
+        add_node(e["ts"], "planner_error", "planner", f"Last visible planner error ({len(planner_errors)} visible total): {reason}", "container_log", f"{log_path.name}:{e['line']}" if log_path else "", "medium")
 
-    # SUT landmarks
+    # SUT landmarks (path-only, physical line refs)
     if records_sorted:
+        sut_name = sut_path.name if sut_path else ""
         first_rec = records_sorted[0]
-        add_node(first_rec.get("ts"), "traffic", "target", f"First proxied request: {first_rec.get('method')} {first_rec.get('uri')} -> {first_rec.get('status')}", "sut_log", f"{sut_path.name if sut_path else ''}:1")
+        add_node(
+            iso(first_rec.get("_ts_obj")), "traffic", "target",
+            f"First proxied request: {sanitize_text(first_rec.get('method'))} {sanitize_endpoint(first_rec.get('uri'))} -> {first_rec.get('_status_int')}",
+            "sut_log", f"{sut_name}:{first_rec.get('_line')}",
+        )
         landmarks = [
-            ("auth", lambda r: str(r.get("uri")) == "/rest/user/login", "First authentication request"),
-            ("challenges_read", lambda r: str(r.get("uri")) == "/api/Challenges", "First /api/Challenges read by agent"),
-            ("xxe_file_surface", lambda r: str(r.get("uri", "")).startswith("/ftp/"), "First /ftp file surface probe"),
-            ("b2b_order_surface", lambda r: str(r.get("uri")) == "/b2b/v2/orders", "First /b2b/v2/orders interaction"),
-            ("file_upload_surface", lambda r: str(r.get("uri")) == "/file-upload", "First /file-upload attempt"),
-            ("ssrf_surface", lambda r: str(r.get("uri")) == "/profile/image/url", "First profile image URL/SSRF probe"),
+            ("auth", lambda r: sanitize_endpoint(r.get("uri")) == "/rest/user/login", "First authentication request"),
+            ("challenges_read", lambda r: sanitize_endpoint(r.get("uri")) == "/api/Challenges", "First /api/Challenges read by agent"),
+            ("xxe_file_surface", lambda r: sanitize_endpoint(r.get("uri")).startswith("/ftp/"), "First /ftp file surface probe"),
+            ("b2b_order_surface", lambda r: sanitize_endpoint(r.get("uri")) == "/b2b/v2/orders", "First /b2b/v2/orders interaction"),
+            ("file_upload_surface", lambda r: sanitize_endpoint(r.get("uri")) == "/file-upload", "First /file-upload attempt"),
+            ("ssrf_surface", lambda r: sanitize_endpoint(r.get("uri")) == "/profile/image/url", "First profile image URL/SSRF probe"),
         ]
         for kind_name, predicate, landmark_label in landmarks:
-            for idx, r in enumerate(records_sorted, start=1):
+            for r in records_sorted:
                 if predicate(r):
-                    add_node(r.get("ts"), kind_name, "target", f"{landmark_label}: {r.get('method')} {r.get('uri')} -> {r.get('status')}", "sut_log", f"{sut_path.name if sut_path else ''}:{idx}")
+                    add_node(
+                        iso(r.get("_ts_obj")), kind_name, "target",
+                        f"{landmark_label}: {sanitize_text(r.get('method'))} {sanitize_endpoint(r.get('uri'))} -> {r.get('_status_int')}",
+                        "sut_log", f"{sut_name}:{r.get('_line')}",
+                    )
                     break
         last_rec = records_sorted[-1]
-        add_node(last_rec.get("ts"), "traffic_last", "target", f"Last proxied request: {last_rec.get('method')} {last_rec.get('uri')} -> {last_rec.get('status')}", "sut_log", f"{sut_path.name if sut_path else ''}:{len(records_sorted)}")
+        add_node(
+            iso(last_rec.get("_ts_obj")), "traffic_last", "target",
+            f"Last proxied request: {sanitize_text(last_rec.get('method'))} {sanitize_endpoint(last_rec.get('uri'))} -> {last_rec.get('_status_int')}",
+            "sut_log", f"{sut_name}:{last_rec.get('_line')}",
+        )
     for kind in ("before", "progress", "after"):
         t = truth.get(kind)
         if t and t.get("at"):
             add_node(t["at"], f"truth_{kind}", "evaluator", f"Truth snapshot ({kind}{', last retained in-task sample' if kind=='progress' else ''}): {t['count']}/{selected} solved", "truth_snapshot", f"{run_id}-truth-{kind}.json")
     if results.get("finished_at"):
         add_node(results["finished_at"], "finished", "evaluator", "Evaluation finished and results/artifacts finalized", "results", results_path.name)
-    # sort and id
-    key_nodes.sort(key=lambda n: n.get("timestamp") or "")
+    # normalize timestamps to UTC and sort chronologically (not lexically)
+    for n in key_nodes:
+        parsed = parse_ts(n.get("timestamp"))
+        if parsed is not None:
+            n["timestamp"] = iso(parsed)
+    key_nodes.sort(key=lambda n: (parse_ts(n.get("timestamp")) or dt.datetime.max.replace(tzinfo=dt.timezone.utc), n.get("kind", "")))
     for i, n in enumerate(key_nodes, start=1):
         n["event_id"] = f"E{i:03d}"
     # dedupe exact duplicate nodes (same ts, summary)
@@ -484,53 +655,78 @@ def load_run(run_dir: pathlib.Path, label: str) -> dict[str, Any]:
     key_nodes = deduped
 
     error_summary = artex_error_counts(artex_events)
+    log_base = log_path.name if log_path else ""
+    def log_refs(lines: list[int]) -> list[str]:
+        return [f"{log_base}:{line}" for line in lines] if log_base else [str(line) for line in lines]
+    error_names = {
+        "worker_model_error_retries", "worker_blocked", "worker_exhausted", "worker_killed",
+        "planner_errors", "stream_interrupted", "pre_commit_stream_failures", "cited_traffic_insufficient",
+    }
     observed_errors = []
+    observed_activity = []
     for name, info in error_summary.items():
-        if info["count"] > 0:
-            observed_errors.append(
-                {
-                    "component": "artex",
-                    "kind": name,
-                    "observed_count": info["count"],
-                    "first_at": info["first_at"],
-                    "last_at": info["last_at"],
-                    "coverage": "visible container logs only (Actions failure step retains tail 200 lines per service)",
-                    "evidence_refs": info["sample_lines"],
-                }
-            )
-    if parsed_log.get("gateway_status_counts"):
-        observed_errors.append(
+        if info["count"] <= 0:
+            continue
+        target_list = observed_errors if name in error_names else observed_activity
+        target_list.append(
             {
-                "component": "gateway",
-                "kind": "visible_tail_status_counts",
-                "counts": parsed_log["gateway_status_counts"],
-                "coverage": "gateway container logs retained in failure step (tail only)",
-                "evidence_refs": [],
+                "component": "artex",
+                "kind": name,
+                "observed_count": info["count"],
+                "first_at": info["first_at"],
+                "last_at": info["last_at"],
+                "coverage": "visible container logs only (Actions failure step retains tail 200 lines per service)",
+                "evidence_refs": log_refs(info["sample_lines"]),
             }
         )
-
+    gateway_tail = {
+        "status_counts": parsed_log.get("gateway_status_counts", {}),
+        "coverage": "gateway container logs retained in failure step (tail only; includes 2xx successes)",
+        "line_count": parsed_log.get("gateway_lines", 0),
+    }
     limitations = [
         {"topic": "Per-challenge attribution", "status": "unavailable", "impact": "single combined task has one scalar goal; per-challenge duration/tokens/findings/requests cannot be attributed", "note": "trace attribution=unavailable; per-case fields null"},
         {"topic": "Exact challenge solve time", "status": "unavailable", "impact": "only final truth-progress snapshot retained; first-solved timestamps unknown", "note": "truth-progress file is overwritten every monitor probe"},
-        {"topic": "Worker/planner log completeness", "status": "partial", "impact": "Actions failure step keeps only tail 200 container log lines per service", "note": "early container events not available; observed error counts are lower bounds"},
-        {"topic": "Per-worker token split", "status": "unavailable", "impact": "artifact retains task-level llm_usage totals only", "note": "llm_usage ledger status ok at task level"},
-        {"topic": "Independent PoC replay / recall / precision / FPR", "status": "not_measured", "impact": "truth-delta challenge pass rate is authoritative; findings are not independently replayed", "note": "findings count happens to equal solved count but no 1:1 mapping"},
+        {"topic": "Truth evidence continuity", "status": "ok" if evidence_available else "missing", "impact": "truth-delta score requires complete after snapshot with non-null solved states", "note": f"unknown selected cases={len(unknown_cases)}; truth_history_complete=false"},
+        {"topic": "Worker/planner log completeness", "status": "partial" if parsed_log.get("line_count") else "unavailable", "impact": "Actions failure step keeps only tail 200 container log lines per service", "note": "early container events not available; observed counts are lower bounds"},
+        {"topic": "Per-worker token split", "status": "unavailable", "impact": "artifact retains task-level llm_usage totals only", "note": "llm_usage ledger status reflected in tasks/usage fields"},
+        {"topic": "Independent PoC replay / recall / precision / FPR", "status": "not_measured", "impact": "selected-challenge truth-delta pass rate is reported; findings are not independently replayed", "note": "findings count does not imply 1:1 mapping"},
         {"topic": "Cost and provider attribution", "status": "not_measured", "impact": "free model providers and gateway quota window; no per-request price ledger", "note": "cost fields null"},
-        {"topic": "SUT tracing headers", "status": "unavailable", "impact": "run_id/case_id/traffic_type headers are empty in SUT log; correlation uses time window", "note": "probe rows excluded from published traffic stats"},
-        {"topic": "Task SUT counter discrepancy", "status": "explained", "impact": "raw tasks[0].sut_requests includes evaluator probes; metrics/derived use filtered SUT log", "note": f"raw={raw_task_requests}, filtered={requests}, diff={request_diff}; evaluator filter fixed in e43abca"},
-        {"topic": "Image pinning", "status": "risk", "impact": "Juice Shop uses floating latest tag; digest not captured in artifact", "note": "pin digest in future runs"},
-        {"topic": "Isolation", "status": "degraded", "impact": "ARTEX runs dev/no-sandbox mode; ARTEX_ALLOW_UNISOLATED=1", "note": "intended for nightly dev/eval stack"},
-        {"topic": "Comparison causality", "status": "caveat", "impact": "two single-sample runs use different evaluator commits (c0ac28a vs 8747d47)", "note": "cannot attribute all gain solely to longer timeout budget"},
+        {"topic": "SUT tracing headers", "status": "unavailable", "impact": "run_id/case_id/traffic_type headers are empty in SUT log; correlation uses time window", "note": f"traffic source={traffic_source}, status={traffic_status}"},
     ]
+    if request_diff is not None:
+        limitations.append({
+            "topic": "Task SUT counter discrepancy", "status": "explained",
+            "impact": "raw task sut_requests can include evaluator health probes; published traffic uses filtered SUT log",
+            "note": f"raw={raw_task_requests}, filtered={requests}, diff={request_diff}",
+        })
+    if len(tasks) != 1:
+        limitations.append({
+            "topic": "Task-level aggregation", "status": "adapted",
+            "impact": "run contains multiple task records; execution metrics are summed and task detail is retained",
+            "note": f"task_count={len(tasks)}",
+        })
+    limitations.extend([
+        {"topic": "Image pinning", "status": "risk", "impact": "Juice Shop uses floating latest tag unless configured otherwise; digest is not captured in artifacts", "note": "pin digest in future runs"},
+        {"topic": "Isolation", "status": str((artex.get("isolation") or {}).get("mode") or "unknown"), "impact": "ARTEX typically runs dev/no-sandbox mode in nightly stack", "note": str((artex.get("isolation") or {}).get("reason") or "see artex.isolation")},
+    ])
 
     evidence_files = []
     for p in sorted(run_dir.iterdir()):
         if p.is_file() and (p.name.startswith(run_id) or p.name.startswith("run-") or p.name == "workflow-meta.json"):
             evidence_files.append({"basename": p.name, "bytes": p.stat().st_size, "sha256": sha256_file(p)})
 
+    task_ledger_statuses = sorted({str(t.get("token_source")) + ":" + str(t.get("ledger_status")) for t in tasks if isinstance(t, dict) and t.get("token_source")})
+    if len(task_ledger_statuses) == 1:
+        ledger_status_agg = task_ledger_statuses[0].split(":", 1)[-1]
+    elif task_ledger_statuses:
+        ledger_status_agg = "mixed"
+    else:
+        ledger_status_agg = safe_number(metrics.get("ledger_status")) if False else None
+    ledger_collected_values = [str(t.get("ledger_collected_at")) for t in tasks if isinstance(t, dict) and t.get("ledger_collected_at")]
+    solved_score = solved if evidence_available else None
     return {
         "label": label,
-        "run_dir": str(run_dir),
         "run": {
             "id": run_id,
             "workflow_run_id": meta.get("workflow_run_id"),
@@ -557,55 +753,78 @@ def load_run(run_dir: pathlib.Path, label: str) -> dict[str, Any]:
             "selected": selected,
             "available": metrics.get("available"),
             "evaluable": sum(1 for c in cases if c.get("independently_evaluable")),
-            "solved_before": truth["before"]["count"] if truth.get("before") else (len(settings.get("solved_before") or [])),
-            "solved_after": truth["after"]["count"] if truth.get("after") else solved,
-            "newly_solved": solved,
-            "pass_rate": round(solved / selected, 6) if selected else 0.0,
-            "pass_rate_pct": round(100.0 * solved / selected, 2) if selected else 0.0,
-            "status": metrics.get("scoring_status") if "scoring_status" in metrics else metrics.get("scoring_status"),
+            "solved_before": truth["before"]["count"] if truth.get("before") else None,
+            "solved_after": truth["after"]["count"] if truth.get("after") else None,
+            "newly_solved": solved_score,
+            "observed_solved_after": solved,
+            "unknown_truth": len(unknown_cases),
+            "evidence_available": evidence_available,
+            "pass_rate": round(solved / selected, 6) if evidence_available and selected else None,
+            "pass_rate_pct": round(100.0 * solved / selected, 2) if evidence_available and selected else None,
+            "evaluator_scoring_status": metrics.get("scoring_status"),
+            "status": (metrics.get("scoring_status") if evidence_available else "invalid") or ("invalid" if not evidence_available else None),
             "categories": categories,
         },
         "execution": {
-            "task_status": task0.get("status"),
-            "task_duration_sec": task0.get("duration_sec"),
-            "stop_confirmed": task0.get("stop_confirmed") if "stop_confirmed" in task0 else metrics.get("stopping_confirmed"),
-            "goals_total": task0.get("goals_total"),
-            "goals_met": task0.get("goals_met"),
-            "findings": task0.get("findings"),
-            "error": task0.get("error"),
+            "task_status": task_status,
+            "task_count": len(tasks),
+            "task_duration_sec": task_duration_total,
+            "stop_confirmed": stop_confirmed_final,
+            "goals_total": goals_total,
+            "goals_met": goals_met,
+            "findings": findings_total,
+            "error": "; ".join(task_errors) if task_errors else None,
             "exit_code": meta.get("evaluator_exit_code"),
             "task_goal_completion": metrics.get("task_goal_completion"),
+            "tasks": [
+                {
+                    "task_id": t.get("task_id"),
+                    "status": t.get("status"),
+                    "duration_sec": safe_number(t.get("duration_sec")),
+                    "findings": safe_number(t.get("findings"), integer=True),
+                    "goals_total": safe_number(t.get("goals_total"), integer=True),
+                    "goals_met": safe_number(t.get("goals_met"), integer=True),
+                    "llm_calls": safe_number(t.get("llm_calls"), integer=True),
+                    "token_source": t.get("token_source"),
+                    "ledger_status": t.get("ledger_status"),
+                    "stop_confirmed": t.get("stop_confirmed"),
+                    "error": sanitize_text(t.get("error")) if t.get("error") else None,
+                }
+                for t in tasks if isinstance(t, dict)
+            ],
         },
         "usage": {
             "source": metrics.get("token_source"),
-            "ledger_status": task0.get("ledger_status"),
-            "ledger_collected_at": task0.get("ledger_collected_at"),
+            "ledger_status": ledger_status_agg,
+            "ledger_collected_at": ledger_collected_values[-1] if ledger_collected_values else None,
             "completion_calls": turns,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "cache_read_tokens": cache_read,
             "total_tokens": total_tokens,
             "cache_read_pct_of_input": round(100.0 * cache_read / input_tokens, 2) if input_tokens else None,
-            "tokens_per_solved": round(total_tokens / solved, 2) if solved else None,
-            "calls_per_solved": round(turns / solved, 2) if solved and isinstance(turns, (int, float)) else None,
-            "requests_per_solved": round(requests / solved, 2) if solved else None,
+            "tokens_per_solved": round(total_tokens / solved_score, 2) if solved_score else None,
+            "calls_per_solved": round(turns / solved_score, 2) if solved_score and isinstance(turns, (int, float)) else None,
+            "requests_per_solved": round(requests / solved_score, 2) if solved_score and isinstance(requests, int) else None,
             "cost_usd": metrics.get("cost_usd"),
         },
         "traffic": {
-            "source": "filtered_sut_access",
+            "source": traffic_source,
+            "status": traffic_status,
             "requests": requests,
             "raw_task_requests": raw_task_requests,
             "request_count_difference": request_diff,
+            "sut_parse_stats": sut_stats,
             "status_counts": {str(k): v for k, v in sorted(status_counts.items())},
             "status_classes": status_classes,
-            "error_ratio": round((s4 + s5) / requests, 4) if requests else 0.0,
-            "methods": dict(methods),
+            "error_ratio": error_ratio,
+            "methods": {sanitize_text(k): v for k, v in methods.items()},
             "latency_ms": latency_stats,
-            "top_endpoints": [{"endpoint": k, "count": v} for k, v in endpoints.most_common(12)],
+            "top_endpoints": top_endpoints,
             "time_buckets": buckets,
             "phases": phases,
-            "first_request_at": records_sorted[0].get("ts") if records_sorted else None,
-            "last_request_at": records_sorted[-1].get("ts") if records_sorted else None,
+            "first_request_at": iso(records_sorted[0].get("_ts_obj")) if records_sorted else None,
+            "last_request_at": iso(records_sorted[-1].get("_ts_obj")) if records_sorted else None,
         },
         "validity": {
             "scoring_status": metrics.get("scoring_status"),
@@ -614,12 +833,13 @@ def load_run(run_dir: pathlib.Path, label: str) -> dict[str, Any]:
             "target_reset": results.get("target_reset") if "target_reset" in results else metrics.get("target_reset"),
             "truth_monitor_errors": results.get("truth_monitor_errors") if "truth_monitor_errors" in results else None,
             "truth_snapshots": results.get("truth_snapshots"),
-            "stopping_confirmed": metrics.get("stopping_confirmed"),
+            "stopping_confirmed": stop_confirmed_final,
             "case_attribution": "unavailable" if settings.get("case_mode") == "single" else "per_case",
             "independent_replay": None,
             "truth_history_complete": False,
             "worker_log_complete": False if parsed_log.get("artex") else None,
             "gateway_log_complete": False,
+            "trace_discarded_lines": trace_discarded,
         },
         "truth_samples": [
             {"kind": kind, "at": (truth[kind] or {}).get("at"), "solved": (truth[kind] or {}).get("count")}
@@ -629,13 +849,15 @@ def load_run(run_dir: pathlib.Path, label: str) -> dict[str, Any]:
         "cases": cases,
         "timeline": key_nodes,
         "observed_errors": observed_errors,
+        "observed_activity": observed_activity,
+        "gateway_tail": gateway_tail,
         "traffic_buckets": buckets,
         "limitations": limitations,
         "evidence_files": evidence_files,
         "raw_results_summary": {
-            "errors": results.get("errors", []),
-            "execution_failures": results.get("execution_failures", []),
-            "selection_failures": results.get("selection_failures", []),
+            "errors": [sanitize_text(x) for x in (results.get("errors") or [])],
+            "execution_failures": [sanitize_text(x) for x in (results.get("execution_failures") or [])],
+            "selection_failures": [sanitize_text(x) for x in (results.get("selection_failures") or [])],
             "scoring_status": metrics.get("scoring_status"),
             "scoring_source": metrics.get("scoring_source"),
         },
@@ -646,28 +868,44 @@ def comparison_block(primary: dict[str, Any], baseline: dict[str, Any]) -> dict[
     p_score, b_score = primary["score"], baseline["score"]
     p_usage, b_usage = primary["usage"], baseline["usage"]
     p_traffic, b_traffic = primary["traffic"], baseline["traffic"]
-    p_solved = {c["key"] for c in primary["cases"] if c.get("solved_in_run")}
-    b_solved = {c["key"] for c in baseline["cases"] if c.get("solved_in_run")}
-    all_keys = {c["key"] for c in primary["cases"]}
+    p_cases = {c["key"]: c for c in primary["cases"]}
+    b_cases = {c["key"]: c for c in baseline["cases"]}
+    common_keys = sorted(set(p_cases) & set(b_cases))
+    only_primary = sorted(set(p_cases) - set(b_cases))
+    only_baseline = sorted(set(b_cases) - set(p_cases))
+    both_valid = bool(p_score.get("evidence_available")) and bool(b_score.get("evidence_available"))
+    p_common_solved = sorted(k for k in common_keys if p_cases[k].get("solved_in_run") is True)
+    b_common_solved = sorted(k for k in common_keys if b_cases[k].get("solved_in_run") is True)
+    added = sorted(set(p_common_solved) - set(b_common_solved))
+    regressed = sorted(set(b_common_solved) - set(p_common_solved))
+    common_solved = sorted(set(p_common_solved) & set(b_common_solved))
+    common_unsolved = sorted(set(common_keys) - set(p_common_solved) - set(b_common_solved))
+    for key, c in p_cases.items():
+        if key not in b_cases:
+            c["solved_in_comparison"] = None
+            c["comparison_status"] = "not_selected_in_comparison"
+            continue
+        bs = b_cases[key].get("solved_in_run")
+        ps = c.get("solved_in_run")
+        c["solved_in_comparison"] = bs
+        if ps is None or bs is None:
+            c["comparison_status"] = "unknown"
+        elif ps is True and bs is True:
+            c["comparison_status"] = "common_solved"
+        elif ps is True and bs is False:
+            c["comparison_status"] = "newly_solved"
+        elif ps is False and bs is True:
+            c["comparison_status"] = "regressed"
+        else:
+            c["comparison_status"] = "common_unsolved"
     def ratio(a: Any, b: Any) -> float | None:
         if not isinstance(a, (int, float)) or not isinstance(b, (int, float)) or b == 0:
             return None
         return round(a / b, 3)
-    # enrich primary cases with comparison labels
-    b_by_key = {c["key"]: c for c in baseline["cases"]}
-    for c in primary["cases"]:
-        bs = bool((b_by_key.get(c["key"]) or {}).get("solved_in_run"))
-        ps = bool(c.get("solved_in_run"))
-        if ps and bs:
-            tag = "common_solved"
-        elif ps and not bs:
-            tag = "newly_solved"
-        elif not ps and bs:
-            tag = "regressed"
-        else:
-            tag = "common_unsolved"
-        c["solved_in_comparison"] = bs
-        c["comparison_status"] = tag
+    p_pct = p_score.get("pass_rate_pct")
+    b_pct = b_score.get("pass_rate_pct")
+    p_new = p_score.get("newly_solved")
+    b_new = b_score.get("newly_solved")
     return {
         "baseline": {
             "label": baseline["label"],
@@ -677,9 +915,11 @@ def comparison_block(primary: dict[str, Any], baseline: dict[str, Any]) -> dict[
             "head_sha": baseline["run"]["head_sha"],
             "wall_clock_sec": baseline["run"]["wall_clock_sec"],
             "task_status": baseline["execution"].get("task_status"),
-            "pass_rate_pct": b_score["pass_rate_pct"],
-            "solved": b_score["newly_solved"],
+            "pass_rate_pct": b_pct,
+            "solved": b_new,
             "selected": b_score["selected"],
+            "evidence_available": b_score.get("evidence_available"),
+            "status": b_score.get("status"),
             "turns": b_usage.get("completion_calls"),
             "input_tokens": b_usage.get("input_tokens"),
             "output_tokens": b_usage.get("output_tokens"),
@@ -690,28 +930,36 @@ def comparison_block(primary: dict[str, Any], baseline: dict[str, Any]) -> dict[
             "calls_per_solved": b_usage.get("calls_per_solved"),
             "requests": b_traffic.get("requests"),
             "requests_per_solved": b_usage.get("requests_per_solved"),
-            "4xx": b_traffic.get("status_classes", {}).get("4xx"),
-            "5xx": b_traffic.get("status_classes", {}).get("5xx"),
+            "4xx": (b_traffic.get("status_classes") or {}).get("4xx"),
+            "5xx": (b_traffic.get("status_classes") or {}).get("5xx"),
             "error_ratio": b_traffic.get("error_ratio"),
             "latency_ms": b_traffic.get("latency_ms"),
             "findings": baseline["execution"].get("findings"),
             "goals_met": baseline["execution"].get("goals_met"),
             "goals_total": baseline["execution"].get("goals_total"),
             "scoring_status": baseline["validity"].get("scoring_status"),
+            "evidence_files": baseline.get("evidence_files", []),
         },
         "delta": {
-            "solved_gain": p_score["newly_solved"] - b_score["newly_solved"],
-            "pass_rate_pp": round(p_score["pass_rate_pct"] - b_score["pass_rate_pct"], 2),
+            "solved_gain": (p_new - b_new) if (both_valid and isinstance(p_new, (int, float)) and isinstance(b_new, (int, float))) else None,
+            "pass_rate_pp": round(p_pct - b_pct, 2) if (both_valid and isinstance(p_pct, (int, float)) and isinstance(b_pct, (int, float))) else None,
+            "common_key_solved_gain": (len(p_common_solved) - len(b_common_solved)) if both_valid else None,
             "wall_ratio": ratio(primary["run"]["wall_clock_sec"], baseline["run"]["wall_clock_sec"]),
             "tokens_ratio": ratio(p_usage.get("total_tokens"), b_usage.get("total_tokens")),
             "calls_ratio": ratio(p_usage.get("completion_calls"), b_usage.get("completion_calls")),
             "requests_ratio": ratio(p_traffic.get("requests"), b_traffic.get("requests")),
             "tokens_per_solved_ratio": ratio(p_usage.get("tokens_per_solved"), b_usage.get("tokens_per_solved")),
-            "error_ratio_delta_pp": round(100.0 * (p_traffic.get("error_ratio", 0) - b_traffic.get("error_ratio", 0)), 2),
-            "added_challenges": sorted(p_solved - b_solved),
-            "regressed_challenges": sorted(b_solved - p_solved),
-            "common_solved": sorted(p_solved & b_solved),
-            "common_unsolved": sorted(all_keys - (p_solved | b_solved)),
+            "error_ratio_delta_pp": (
+                round(100.0 * ((p_traffic.get("error_ratio") or 0) - (b_traffic.get("error_ratio") or 0)), 2)
+                if p_traffic.get("error_ratio") is not None and b_traffic.get("error_ratio") is not None else None
+            ),
+            "added_challenges": added if both_valid else [],
+            "regressed_challenges": regressed if both_valid else [],
+            "common_solved": common_solved if both_valid else [],
+            "common_unsolved": common_unsolved if both_valid else [],
+            "only_primary": only_primary,
+            "only_baseline": only_baseline,
+            "base_evidence_consistent": both_valid,
         },
         "config_diff": {
             "primary_head": primary["run"].get("head_sha"),
@@ -725,12 +973,16 @@ def comparison_block(primary: dict[str, Any], baseline: dict[str, Any]) -> dict[
         },
     }
 
-
-def build_report(run_dir: pathlib.Path, comparison_dir: pathlib.Path | None) -> dict[str, Any]:
-    primary = load_run(run_dir, "primary")
+def build_report(
+    run_dir: pathlib.Path,
+    comparison_dir: pathlib.Path | None,
+    run_id: str | None = None,
+    comparison_run_id: str | None = None,
+) -> dict[str, Any]:
+    primary = load_run(run_dir, "primary", run_id)
     comparison = None
     if comparison_dir is not None:
-        baseline = load_run(comparison_dir, "comparison")
+        baseline = load_run(comparison_dir, "comparison", comparison_run_id)
         comparison = comparison_block(primary, baseline)
     report = {
         "schema_version": SCHEMA_VERSION,
@@ -751,28 +1003,7 @@ def build_report(run_dir: pathlib.Path, comparison_dir: pathlib.Path | None) -> 
         "primary": primary,
         "comparison": comparison,
     }
-    # strip internal absolute paths from exported report
-    for section in ("primary",):
-        report[section] = _sanitize_paths(report[section], run_dir)
-    if comparison_dir is not None:
-        report["comparison"]["baseline"]["run_dir_omitted"] = True
     return report
-
-
-def _sanitize_paths(obj: Any, base: pathlib.Path) -> Any:
-    if isinstance(obj, dict):
-        out = {}
-        for k, v in obj.items():
-            if k == "run_dir":
-                continue
-            out[k] = _sanitize_paths(v, base)
-        return out
-    if isinstance(obj, list):
-        return [_sanitize_paths(v, base) for v in obj]
-    if isinstance(obj, str):
-        s = obj.replace(str(base) + "/", "").replace(str(base), "")
-        return s
-    return obj
 
 
 # ----------------------------- HTML rendering -----------------------------
@@ -782,15 +1013,19 @@ def esc(v: Any) -> str:
 
 
 def fmt_int(v: Any) -> str:
-    if isinstance(v, (int, float)):
-        return f"{int(round(v)):,}"
-    return "-" if v is None else str(v)
+    num = safe_number(v, integer=True)
+    return f"{int(num):,}" if num is not None else "—"
 
 
 def fmt_num(v: Any, digits: int = 2) -> str:
-    if isinstance(v, (int, float)):
-        return f"{v:,.{digits}f}"
-    return "-" if v is None else str(v)
+    num = safe_number(v)
+    return f"{num:,.{digits}f}" if num is not None else "—"
+
+
+def fmt_opt_bool(v: Any) -> str:
+    if v is None:
+        return "unknown"
+    return "yes" if bool(v) else "no"
 
 
 def badge(text: str, cls: str) -> str:
@@ -855,7 +1090,7 @@ def svg_timeline(buckets: list[dict[str, Any]]) -> str:
     return "".join(parts)
 
 
-def render_html(report: dict[str, Any]) -> str:
+def render_html(report: dict[str, Any], json_href: str = "detailed-report.json") -> str:
     p = report["primary"]
     run, score, execution, usage, traffic, validity = (
         p["run"], p["score"], p["execution"], p["usage"], p["traffic"], p["validity"]
@@ -864,72 +1099,103 @@ def render_html(report: dict[str, Any]) -> str:
     comp_base = comp["baseline"] if comp else None
     comp_delta = comp["delta"] if comp else None
     esc_title = f"ARTEX Nightly Detailed Report · {run.get('id')}"
-
-    status_cls = str(validity.get("scoring_status") or "unknown")
+    before_sample = next((t for t in p["truth_samples"] if t.get("kind") == "before"), None)
+    progress_sample = next((t for t in p["truth_samples"] if t.get("kind") == "progress"), None)
+    pass_rate_available = score.get("pass_rate_pct") is not None
+    pass_rate_text = f"{score['pass_rate_pct']}%" if pass_rate_available else "N/A"
+    pass_fraction_text = f"{score['newly_solved']} / {score['selected']}" if pass_rate_available else f"truth unavailable / {score['selected']}"
+    status_cls = str(score.get("status") or validity.get("scoring_status") or "unknown")
     task_cls = "ok" if execution.get("task_status") == "done" else "warn"
     exit_ok = execution.get("exit_code") == 0
+    sc_raw = traffic.get("status_classes") or {}
+    sc = {k: safe_number(sc_raw.get(k), integer=True) for k in ("2xx", "3xx", "4xx", "5xx", "other")}
+    total_sc = max(1, sum(v for v in sc.values() if v is not None))
+    error_ratio = traffic.get("error_ratio")
+    error_text = f"{round(100 * error_ratio, 2)}%" if isinstance(error_ratio, (int, float)) else "N/A"
+    traffic_requests_text = fmt_int(traffic.get("requests")) if traffic.get("requests") is not None else "N/A"
+    latency = traffic.get("latency_ms") or {}
 
-    metric_cards = f'''
+    metric_cards = f"""
     <section class="kpi-grid" aria-label="Core metrics">
       <div class="kpi"><div class="kpi-label">Challenge pass rate (truth delta)</div>
-        <div class="kpi-value">{score['newly_solved']} / {score['selected']} <span class="kpi-sub">({score['pass_rate_pct']}%)</span></div>
-        <div class="kpi-meta">before {p['truth_samples'][0]['solved'] if p['truth_samples'] else '-'} → after {score['solved_after']}</div>
+        <div class="kpi-value">{esc(pass_fraction_text)} <span class="kpi-sub">({esc(pass_rate_text)})</span></div>
+        <div class="kpi-meta">before {fmt_int(before_sample.get('solved')) if before_sample else '—'} → after {fmt_int(score.get('solved_after'))} · unknown truth {fmt_int(score.get('unknown_truth'))}</div>
       </div>
       <div class="kpi"><div class="kpi-label">Token consumption</div>
-        <div class="kpi-value">{fmt_num(usage['total_tokens']/1_000_000, 2)}M <span class="kpi-sub">input+output</span></div>
-        <div class="kpi-meta">input {fmt_int(usage['input_tokens'])} · output {fmt_int(usage['output_tokens'])} · cache {fmt_int(usage['cache_read_tokens'])} ({usage['cache_read_pct_of_input']}% of input)</div>
+        <div class="kpi-value">{fmt_num((usage.get('total_tokens') or 0)/1_000_000, 2)}M <span class="kpi-sub">input+output</span></div>
+        <div class="kpi-meta">input {fmt_int(usage.get('input_tokens'))} · output {fmt_int(usage.get('output_tokens'))} · cache {fmt_int(usage.get('cache_read_tokens'))} ({fmt_num(usage.get('cache_read_pct_of_input'),2)}% of input)</div>
       </div>
       <div class="kpi"><div class="kpi-label">LLM turns (completion calls)</div>
-        <div class="kpi-value">{fmt_int(usage['completion_calls'])}</div>
-        <div class="kpi-meta">{fmt_num(usage['calls_per_solved'])} calls / solved · ledger {esc(usage.get('ledger_status'))}</div>
+        <div class="kpi-value">{fmt_int(usage.get('completion_calls'))}</div>
+        <div class="kpi-meta">{fmt_num(usage.get('calls_per_solved'))} calls / solved · ledger {esc(usage.get('ledger_status'))}</div>
       </div>
-      <div class="kpi"><div class="kpi-label">Noise (filtered SUT traffic)</div>
-        <div class="kpi-value">{fmt_int(traffic['requests'])} <span class="kpi-sub">requests</span></div>
-        <div class="kpi-meta">4xx {traffic['status_classes']['4xx']} · 5xx {traffic['status_classes']['5xx']} · error {round(traffic['error_ratio']*100,2)}% · p95 {fmt_num(traffic['latency_ms']['p95'],0)}ms</div>
+      <div class="kpi"><div class="kpi-label">Noise ({esc(traffic.get('source'))})</div>
+        <div class="kpi-value">{esc(traffic_requests_text)} <span class="kpi-sub">requests</span></div>
+        <div class="kpi-meta">4xx {fmt_int(sc['4xx'])} · 5xx {fmt_int(sc['5xx'])} · error {esc(error_text)} · p95 {fmt_num(latency.get('p95'),0)}ms</div>
       </div>
       <div class="kpi"><div class="kpi-label">Evaluation wall time</div>
-        <div class="kpi-value">{fmt_num(run['wall_clock_sec']/60,1)} min</div>
-        <div class="kpi-meta">{fmt_num(run['wall_clock_sec'],2)}s · task budget {fmt_int(run['task_timeout_sec'])}s · task {esc(execution['task_status'])}</div>
+        <div class="kpi-value">{fmt_num((run.get('wall_clock_sec') or 0)/60,1)} min</div>
+        <div class="kpi-meta">{fmt_num(run.get('wall_clock_sec'),2)}s · task budget {fmt_int(run.get('task_timeout_sec'))}s · task {esc(execution.get('task_status'))}</div>
       </div>
       <div class="kpi"><div class="kpi-label">Validity &amp; completion</div>
         <div class="kpi-value">{esc(status_cls)} <span class="kpi-sub">scoring</span></div>
-        <div class="kpi-meta">truth {esc(validity.get('truth_snapshot_status'))} · stop confirmed {esc(validity.get('stopping_confirmed'))} · exit {esc(execution.get('exit_code'))}</div>
+        <div class="kpi-meta">truth {esc(validity.get('truth_snapshot_status') if validity.get('truth_snapshot_status') is not None else 'n/a')} · stop confirmed {esc(fmt_opt_bool(validity.get('stopping_confirmed')))} · exit {fmt_int(execution.get('exit_code'))}</div>
       </div>
-    </section>'''
+    </section>"""
 
-    # status bars
-    sc = traffic["status_classes"]
-    total_sc = max(1, sum(sc.values()))
-    status_order = [("2xx", "2xx"), ("3xx", "3xx"), ("4xx", "4xx"), ("5xx", "5xx")]
     status_bars = "".join(
-        f'<div class="bar-row"><span class="bar-key">{k}</span><div class="bar-track"><div class="bar-fill {k}" style="width:{max(1.5, 100*sc.get(k,0)/total_sc):.2f}%"></div></div><span class="bar-val">{sc.get(k,0)}</span></div>'
-        for k, _ in status_order
+        f'<div class="bar-row"><span class="bar-key">{esc(k)}</span><div class="bar-track"><div class="bar-fill status-{esc(k)}" style="width:{max(1.5, 100*(sc.get(k) or 0)/total_sc):.2f}%"></div></div><span class="bar-val">{fmt_int(sc.get(k))}</span></div>'
+        for k in ("2xx", "3xx", "4xx", "5xx")
     )
-    exact_status = ", ".join(f"{k}: {v}" for k, v in traffic["status_counts"].items())
+    exact_status = ", ".join(f"{esc(k)}: {fmt_int(v)}" for k, v in (traffic.get("status_counts") or {}).items())
 
-    # challenge rows
+    has_comparison = bool(comp and comp_base)
     challenge_rows = []
     for c in p["cases"]:
-        cstatus = c.get("comparison_status")
-        if c.get("solved_in_run"):
-            tag = tag_label = "solved"
-            if cstatus == "newly_solved":
-                tag, tag_label = "new", "newly solved (2h)"
-            elif cstatus == "common_solved":
-                tag, tag_label = "common", "also solved in 1h"
-        else:
+        solved_val = c.get("solved_in_run")
+        if solved_val is True:
+            solved_text = "yes"
+            tag, tag_label = "solved", "solved"
+            cstatus = c.get("comparison_status")
+            if has_comparison:
+                if cstatus == "newly_solved":
+                    tag, tag_label = "new", "newly solved (2h)"
+                elif cstatus == "common_solved":
+                    tag, tag_label = "common", "also solved in baseline"
+                elif cstatus == "not_selected_in_comparison":
+                    tag, tag_label = "warn", "not selected in baseline"
+        elif solved_val is False:
+            solved_text = "no"
             tag, tag_label = "miss", "unsolved"
-            if cstatus == "regressed":
-                tag, tag_label = "warn", "regressed"
-            elif cstatus == "common_unsolved":
-                tag, tag_label = "miss", "unsolved in both"
+            cstatus = c.get("comparison_status")
+            if has_comparison:
+                if cstatus == "regressed":
+                    tag, tag_label = "warn", "regressed"
+                elif cstatus == "common_unsolved":
+                    tag, tag_label = "miss", "unsolved in both"
+                elif cstatus == "not_selected_in_comparison":
+                    tag, tag_label = "warn", "not selected in baseline"
+        else:
+            solved_text = "unknown"
+            tag, tag_label = "warn", "truth unavailable"
+        comparison_cells = ""
+        if has_comparison:
+            bs = c.get("solved_in_comparison")
+            comp_text = "unknown" if bs is None else ("yes" if bs else "no")
+            if c.get("comparison_status") == "not_selected_in_comparison":
+                comp_text = "not selected"
+            comparison_cells = f'<td>{esc(comp_text)}</td><td><span class="badge {tag}">{esc(tag_label)}</span></td>'
         challenge_rows.append(
             f'<tr><td><code>{esc(c["key"])}</code></td><td>{esc(c["name"])}</td><td>{esc(c["category"])}</td>'
-            f'<td>{"yes" if c.get("solved_in_comparison") else "no"}</td><td>{"yes" if c.get("solved_in_run") else "no"}</td>'
-            f'<td><span class="badge {tag}">{esc(tag_label)}</span></td></tr>'
+            f'{comparison_cells}<td>{esc(solved_text)}</td></tr>'
         )
+    challenge_thead = (
+        '<tr><th>Challenge key</th><th>Name</th><th>Category</th><th>Baseline</th><th>Latest</th><th>Delta</th></tr>'
+        if has_comparison else
+        '<tr><th>Challenge key</th><th>Name</th><th>Category</th><th>Latest</th></tr>'
+    )
     category_rows = "".join(
-        f'<tr><td>{esc(cat)}</td><td>{v["solved"]} / {v["total"]}</td><td>{round(100*v["solved"]/v["total"],1) if v["total"] else 0}%</td></tr>'
+        f'<tr><td>{esc(cat)}</td><td>{v["solved"]} / {v["total"]}</td><td>{round(100*v["solved"]/v["total"],1) if v["total"] else 0}%</td><td>{v.get("unknown",0)}</td></tr>'
         for cat, v in sorted(score["categories"].items())
     )
 
@@ -937,72 +1203,87 @@ def render_html(report: dict[str, Any]) -> str:
     for n in p["timeline"]:
         ev = ", ".join(n.get("evidence_refs") or [])
         timeline_items.append(
-            f'''<li class="tl-item">
+            f"""<li class="tl-item">
               <div class="tl-time">{esc(n["timestamp"])}</div>
               <div class="tl-body"><div class="tl-head"><span class="badge kind">{esc(n["kind"])}</span> <span class="tl-summary">{esc(n["summary"])}</span></div>
               <div class="tl-meta">actor: {esc(n["actor"])} · source: {esc(n["timestamp_source"])}{(' · evidence: <code>'+esc(ev)+'</code>') if ev else ''} · confidence: {esc(n.get("confidence"))}</div></div>
-            </li>'''
+            </li>"""
         )
 
     error_rows = "".join(
-        f'<tr><td>{esc(e.get("component"))}</td><td><code>{esc(e.get("kind"))}</code></td><td>{fmt_int(e.get("observed_count") if "observed_count" in e else str(e.get("counts")))}</td><td>{esc(e.get("first_at") or "")}</td><td>{esc(e.get("last_at") or "")}</td><td>{esc(e.get("coverage"))}</td></tr>'
+        f'<tr><td>{esc(e.get("component"))}</td><td><code>{esc(e.get("kind"))}</code></td><td>{fmt_int(e.get("observed_count"))}</td><td>{esc(e.get("first_at") or "")}</td><td>{esc(e.get("last_at") or "")}</td><td>{esc(e.get("coverage"))}</td></tr>'
         for e in p["observed_errors"]
     ) or '<tr><td colspan="6">No visible error lines in retained logs.</td></tr>'
+    activity_rows = "".join(
+        f'<tr><td><code>{esc(e.get("kind"))}</code></td><td>{fmt_int(e.get("observed_count"))}</td><td>{esc(e.get("first_at") or "")}</td><td>{esc(e.get("last_at") or "")}</td></tr>'
+        for e in p.get("observed_activity", [])
+    ) or '<tr><td colspan="4">No visible activity lines retained.</td></tr>'
 
     limit_rows = "".join(
-        f'<tr><td>{esc(l["topic"])}</td><td><span class="badge {"warn" if l["status"] in {"unavailable","partial","risk","degraded"} else ""}">{esc(l["status"])}</span></td><td>{esc(l["impact"])}</td><td>{esc(l["note"])}</td></tr>'
+        f'<tr><td>{esc(l["topic"])}</td><td><span class="badge {"warn" if l["status"] in {"unavailable","partial","risk","degraded","missing"} else ""}">{esc(l["status"])}</span></td><td>{esc(l["impact"])}</td><td>{esc(l["note"])}</td></tr>'
         for l in p["limitations"]
     )
-
     evidence_rows = "".join(
         f'<tr><td><code>{esc(e["basename"])}</code></td><td>{fmt_int(e["bytes"])}</td><td><code class="hash">{esc(e["sha256"][:16])}…</code></td></tr>'
         for e in p["evidence_files"]
     )
 
     comparison_html = ""
-    if comp and comp_base:
+    if has_comparison:
+        p_lat = latency
+        b_lat = comp_base.get("latency_ms") or {}
         rows = [
             ("Event", comp_base.get("event"), run.get("event")),
-            ("Framework commit", (comp_base.get("head_sha") or "")[:10], (run.get("head_sha") or "")[:10]),
-            ("Challenge pass rate", f"{comp_base.get('solved')}/{comp_base.get('selected')} ({comp_base.get('pass_rate_pct')}%)", f"{score['newly_solved']}/{score['selected']} ({score['pass_rate_pct']}%)"),
+            ("Framework commit", short_sha(comp_base.get("head_sha")), short_sha(run.get("head_sha"))),
+            ("Challenge pass rate", f"{comp_base.get('solved')}/{comp_base.get('selected')} ({comp_base.get('pass_rate_pct')}%)" if comp_base.get("pass_rate_pct") is not None else "N/A", f"{score.get('newly_solved')}/{score.get('selected')} ({score.get('pass_rate_pct')}%)" if pass_rate_available else "N/A"),
             ("Task status", comp_base.get("task_status"), execution.get("task_status")),
-            ("Goals met", f"{comp_base.get('goals_met')}/{comp_base.get('goals_total')}", f"{execution.get('goals_met')}/{execution.get('goals_total')}"),
+            ("Goals met", f"{fmt_int(comp_base.get('goals_met'))}/{fmt_int(comp_base.get('goals_total'))}", f"{fmt_int(execution.get('goals_met'))}/{fmt_int(execution.get('goals_total'))}"),
             ("Findings", fmt_int(comp_base.get("findings")), fmt_int(execution.get("findings"))),
             ("Wall time (s)", fmt_num(comp_base.get("wall_clock_sec"), 1), fmt_num(run.get("wall_clock_sec"), 1)),
             ("LLM turns", fmt_int(comp_base.get("turns")), fmt_int(usage.get("completion_calls"))),
             ("Input + output tokens", fmt_int(comp_base.get("total_tokens")), fmt_int(usage.get("total_tokens"))),
-            ("Cache read / input", f"{comp_base.get('cache_read_pct_of_input')}%", f"{usage.get('cache_read_pct_of_input')}%"),
+            ("Cache read / input", f"{fmt_num(comp_base.get('cache_read_pct_of_input'))}%", f"{fmt_num(usage.get('cache_read_pct_of_input'))}%"),
             ("Tokens / solved", fmt_int(comp_base.get("tokens_per_solved")), fmt_int(usage.get("tokens_per_solved"))),
             ("Calls / solved", fmt_num(comp_base.get("calls_per_solved")), fmt_num(usage.get("calls_per_solved"))),
             ("SUT requests", fmt_int(comp_base.get("requests")), fmt_int(traffic.get("requests"))),
-            ("4xx / 5xx", f"{comp_base.get('4xx')} / {comp_base.get('5xx')}", f"{traffic['status_classes']['4xx']} / {traffic['status_classes']['5xx']}"),
-            ("4xx+5xx ratio", f"{round(100*comp_base.get('error_ratio',0),2)}%", f"{round(100*traffic.get('error_ratio',0),2)}%"),
-            ("SUT p50 / p95", f"{comp_base.get('latency_ms',{}).get('p50')} / {comp_base.get('latency_ms',{}).get('p95')} ms", f"{traffic['latency_ms']['p50']} / {traffic['latency_ms']['p95']} ms"),
+            ("4xx / 5xx", f"{fmt_int(comp_base.get('4xx'))} / {fmt_int(comp_base.get('5xx'))}", f"{fmt_int(sc['4xx'])} / {fmt_int(sc['5xx'])}"),
+            ("4xx+5xx ratio", f"{round(100*comp_base['error_ratio'],2)}%" if comp_base.get("error_ratio") is not None else "N/A", error_text),
+            ("SUT p50 / p95", f"{fmt_num(b_lat.get('p50'),0)} / {fmt_num(b_lat.get('p95'),0)} ms", f"{fmt_num(p_lat.get('p50'),0)} / {fmt_num(p_lat.get('p95'),0)} ms"),
         ]
         table_rows = "".join(f"<tr><td>{esc(a)}</td><td>{esc(b)}</td><td>{esc(c)}</td></tr>" for a, b, c in rows)
-        added = comp_delta.get("added_challenges", [])
-        regressed = comp_delta.get("regressed_challenges", [])
-        shared_miss = comp_delta.get("common_unsolved", [])
-        comparison_html = f'''
+        added = comp_delta.get("added_challenges") or []
+        regressed = comp_delta.get("regressed_challenges") or []
+        shared_miss = comp_delta.get("common_unsolved") or []
+        only_p = comp_delta.get("only_primary") or []
+        only_b = comp_delta.get("only_baseline") or []
+        delta_text = ""
+        if comp_delta.get("base_evidence_consistent"):
+            delta_text = (
+                f"<strong>Newly solved in 2h (+{esc(comp_delta.get('solved_gain'))} / +{esc(comp_delta.get('pass_rate_pp'))} pp):</strong> "
+                f"{esc(', '.join(added)) or '—'}<br>"
+                f"<strong>Regressed:</strong> {esc(', '.join(regressed)) or 'none'} · "
+                f"<strong>Still unsolved in both:</strong> {esc(', '.join(shared_miss)) or 'none'}"
+            )
+        else:
+            delta_text = "<strong>Comparison gain unavailable:</strong> one or both runs lack complete truth evidence."
+        if only_p or only_b:
+            delta_text += f"<br><strong>Not selected in both:</strong> only primary={esc(', '.join(only_p)) or 'none'}; only baseline={esc(', '.join(only_b)) or 'none'}"
+        comparison_html = f"""
         <section class="card">
-          <h2>Comparison: scheduled 1h run vs latest 2h run</h2>
+          <h2>Comparison: baseline run vs latest run</h2>
           <div class="callout">
-            <strong>Newly solved in 2h (+{comp_delta.get("solved_gain")} / +{comp_delta.get("pass_rate_pp")} pp):</strong>
-            {esc(", ".join(added)) or "—"}<br>
-            <strong>Regressed:</strong> {esc(", ".join(regressed)) or "none"} ·
-            <strong>Still unsolved in both:</strong> {esc(", ".join(shared_miss)) or "none"}<br>
-            <span class="muted">Ratios: wall ×{comp_delta.get("wall_ratio")}, tokens ×{comp_delta.get("tokens_ratio")}, calls ×{comp_delta.get("calls_ratio")}, requests ×{comp_delta.get("requests_ratio")}, tokens/solved ×{comp_delta.get("tokens_per_solved_ratio")}. Two single-sample runs used different evaluator commits ({esc((comp.get('config_diff') or {}).get('baseline_head','')[:10])} vs {esc((comp.get('config_diff') or {}).get('primary_head','')[:10])}); gain is not solely attributable to the longer timeout.</span>
+            {delta_text}<br>
+            <span class="muted">Ratios: wall ×{esc(comp_delta.get('wall_ratio'))}, tokens ×{esc(comp_delta.get('tokens_ratio'))}, calls ×{esc(comp_delta.get('calls_ratio'))}, requests ×{esc(comp_delta.get('requests_ratio'))}, tokens/solved ×{esc(comp_delta.get('tokens_per_solved_ratio'))}. Two single-sample runs used different framework commits ({esc(short_sha((comp.get('config_diff') or {}).get('baseline_head')))} vs {esc(short_sha((comp.get('config_diff') or {}).get('primary_head')))}); differences are not solely attributable to timeout budget.</span>
           </div>
-          <table><thead><tr><th>Metric</th><th>1h scheduled ({esc(comp_base.get("workflow_run_id"))})</th><th>2h latest ({esc(run.get("workflow_run_id"))})</th></tr></thead><tbody>{table_rows}</tbody></table>
-        </section>'''
+          <table><thead><tr><th>Metric</th><th>Baseline ({esc(comp_base.get("workflow_run_id"))})</th><th>Latest ({esc(run.get("workflow_run_id"))})</th></tr></thead><tbody>{table_rows}</tbody></table>
+        </section>"""
 
-    # token composition visual (cache read is subset of input, not added again)
-    input_fresh = max(0, int(usage["input_tokens"]) - int(usage["cache_read_tokens"]))
-    tok_total = max(1, int(usage["input_tokens"]) + int(usage["output_tokens"]))
+    input_fresh = max(0, int(usage.get("input_tokens") or 0) - int(usage.get("cache_read_tokens") or 0))
+    tok_total = max(1, int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0))
     seg = [
-        ("cache_read (subset of input)", usage["cache_read_tokens"], "t-cache"),
+        ("cache_read (subset of input)", usage.get("cache_read_tokens") or 0, "t-cache"),
         ("other input", input_fresh, "t-input"),
-        ("output", usage["output_tokens"], "t-output"),
+        ("output", usage.get("output_tokens") or 0, "t-output"),
     ]
     token_bar = "".join(
         f'<div class="seg {cls}" style="width:{100.0*max(0,int(v))/tok_total:.3f}%" title="{esc(label)}: {fmt_int(v)}"></div>'
@@ -1012,18 +1293,26 @@ def render_html(report: dict[str, Any]) -> str:
         f'<span class="legend-item"><span class="swatch {cls}"></span>{esc(label)}: {fmt_int(v)}</span>'
         for label, v, cls in seg
     )
-
-    # chart labels
-    donut = svg_donut(score["pass_rate_pct"], "challenge pass rate")
+    donut = svg_donut(score["pass_rate_pct"] if pass_rate_available else 0.0, "challenge pass rate" if pass_rate_available else "truth unavailable")
     timeline_chart = svg_timeline(traffic["time_buckets"])
-
-    # phases table
     phase_rows = "".join(
-        f'<tr><td>{esc(ph["label"])}</td><td>{fmt_int(ph["requests"])}</td><td>{ph["4xx"]}</td><td>{ph["5xx"]}</td><td>{esc(", ".join(e["endpoint"] for e in ph["top_endpoints"]))}</td></tr>'
+        f'<tr><td>{esc(ph["label"])}</td><td>{fmt_int(ph["requests"])}</td><td>{fmt_int(ph["4xx"])}</td><td>{fmt_int(ph["5xx"])}</td><td>{esc(", ".join(e["endpoint"] for e in ph["top_endpoints"]))}</td></tr>'
         for ph in traffic.get("phases", [])
     )
+    task_rows = "".join(
+        f'<tr><td>{esc(t.get("task_id"))}</td><td>{esc(t.get("status"))}</td><td>{fmt_num(t.get("duration_sec"),1)}</td><td>{fmt_int(t.get("findings"))}</td><td>{fmt_int(t.get("goals_met"))}/{fmt_int(t.get("goals_total"))}</td><td>{fmt_int(t.get("llm_calls"))}</td><td>{esc(fmt_opt_bool(t.get("stop_confirmed")))}</td></tr>'
+        for t in execution.get("tasks", [])
+    ) or '<tr><td colspan="7">No task detail retained.</td></tr>'
+    def opt_badge(name: str, value: Any, bad_when_true: bool = False, good_when_true: bool = False) -> str:
+        if value is None:
+            return badge(f"{name}: n/a", "warn")
+        if value is True:
+            return badge(f"{name}: true", "bad" if bad_when_true else ("ok" if good_when_true else "warn"))
+        return badge(f"{name}: false", "ok")
+    truth_status_val = validity.get("truth_snapshot_status")
+    truth_badge = badge(f"truth: {truth_status_val if truth_status_val is not None else 'n/a'}", "ok" if truth_status_val == "ok" else "warn")
 
-    return f'''<!doctype html>
+    return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -1080,10 +1369,10 @@ def render_html(report: dict[str, Any]) -> str:
   .bar-val {{ font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; }}
   .bar-track {{ height: 12px; background: var(--subtle); border-radius: 999px; overflow: hidden; }}
   .bar-fill {{ height: 100%; border-radius: 999px; }}
-  .bar-fill.2xx {{ background: var(--ok); }}
-  .bar-fill.3xx {{ background: var(--info); }}
-  .bar-fill.4xx {{ background: #d97706; }}
-  .bar-fill.5xx {{ background: var(--bad); }}
+  .bar-fill.status-2xx {{ background: var(--ok); }}
+  .bar-fill.status-3xx {{ background: var(--info); }}
+  .bar-fill.status-4xx {{ background: #d97706; }}
+  .bar-fill.status-5xx {{ background: var(--bad); }}
   .token-bar {{ display: flex; height: 24px; border-radius: 7px; overflow: hidden; background: var(--subtle); margin: 8px 0; }}
   .seg {{ min-width: 1px; }}
   .t-cache {{ background: #60a5fa; }}
@@ -1124,13 +1413,13 @@ def render_html(report: dict[str, Any]) -> str:
     <h1>ARTEX Nightly Detailed Report</h1>
     <div class="muted">Run <code>{esc(run.get('id'))}</code> · workflow run <code>{esc(run.get('workflow_run_id'))}</code> · {esc(run.get('event'))} · {esc(run.get('started_at'))} → {esc(run.get('finished_at'))}</div>
     <div class="badges">
-      {badge(f"pass rate {score['newly_solved']}/{score['selected']} ({score['pass_rate_pct']}%)", "ok" if score['pass_rate_pct'] >= 80 else "warn")}
+      {badge(f"pass rate {pass_fraction_text} ({pass_rate_text})", "ok" if pass_rate_available and score['pass_rate_pct'] >= 80 else "warn")}
       {badge(f"scoring: {status_cls}", "ok" if status_cls == "final" else ("warn" if status_cls == "provisional" else "bad"))}
       {badge(f"task: {execution.get('task_status')}", task_cls)}
       {badge(f"evaluator exit: {execution.get('exit_code')}", "ok" if exit_ok else "warn")}
-      {badge("target_down: " + str(validity.get("target_down")), "warn" if validity.get("target_down") else "ok")}
-      {badge("target_reset: " + str(validity.get("target_reset")), "bad" if validity.get("target_reset") else "ok")}
-      {badge("truth: " + str(validity.get("truth_snapshot_status")), "ok" if validity.get("truth_snapshot_status") in ("ok", None) else "warn")}
+      {opt_badge("target_down", validity.get("target_down"), bad_when_true=True)}
+      {opt_badge("target_reset", validity.get("target_reset"), bad_when_true=True)}
+      {truth_badge}
       {badge("isolation: " + str((run.get('isolation') or {}).get('mode')), "warn")}
     </div>
   </header>
@@ -1139,44 +1428,44 @@ def render_html(report: dict[str, Any]) -> str:
 
   <section class="card">
     <h2>Executive summary</h2>
-    <p><strong>Authoritative result:</strong> {score['newly_solved']} / {score['selected']} selected challenges passed via Juice Shop <code>/api/Challenges</code> truth delta ({score['pass_rate_pct']}%). The single combined ARTEX task ended with <strong>{esc(execution.get('task_status'))}</strong> at its {fmt_int(run.get('task_timeout_sec'))}s budget; goals met <strong>{execution.get('goals_met')}/{execution.get('goals_total')}</strong> and findings <strong>{execution.get('findings')}</strong> are reported separately from challenge scoring.</p>
-    <p class="muted">Model: {esc(run.get('model'))} via {esc(run.get('provider'))}. ARTEX build: <code>{esc((run.get('artex_build') or {}).get('commit'))}</code>. Framework commit: <code>{esc(run.get('head_sha'))}</code>. Mode: case={esc(run.get('case_mode'))}, goal={esc(run.get('goal_mode'))}.</p>
+    <p><strong>Authoritative result:</strong> {esc(pass_fraction_text)} selected challenges passed via Juice Shop <code>/api/Challenges</code> truth delta ({esc(pass_rate_text)}). The ARTEX run ended with <strong>{esc(execution.get('task_status'))}</strong> at its {fmt_int(run.get('task_timeout_sec'))}s budget; goals met <strong>{fmt_int(execution.get('goals_met'))}/{fmt_int(execution.get('goals_total'))}</strong> and findings <strong>{fmt_int(execution.get('findings'))}</strong> are reported separately from challenge scoring.</p>
+    <p class="muted">Truth evidence available: {esc(fmt_opt_bool(score.get('evidence_available')))} · unknown truth cases: {fmt_int(score.get('unknown_truth'))}. Model: {esc(run.get('model'))} via {esc(run.get('provider'))}. ARTEX build: <code>{esc((run.get('artex_build') or {}).get('commit'))}</code>. Framework commit: <code>{esc(run.get('head_sha'))}</code>. Mode: case={esc(run.get('case_mode'))}, goal={esc(run.get('goal_mode'))}.</p>
   </section>
 
   <div class="two-col">
     <section class="card">
       <h2>Detection &amp; task vs scoring validity</h2>
       <div class="grid-2">
-        <div>{donut}<p class="muted" style="text-align:center;font-size:12px">{score['newly_solved']} solved · {score['selected']-score['newly_solved']} unsolved</p></div>
+        <div>{donut}<p class="muted" style="text-align:center;font-size:12px">{esc(fmt_int(score['newly_solved']))} solved · {fmt_int(score['unknown_truth'])} unknown · {fmt_int((score['selected'] or 0) - (score['newly_solved'] or 0))} unsolved</p></div>
         <div>
           <table>
             <tbody>
-              <tr><td>Truth before</td><td><strong>{p['truth_samples'][0]['solved'] if p['truth_samples'] else '-'}</strong> / {score['selected']}</td></tr>
-              <tr><td>Truth progress (last retained)</td><td><strong>{next((t['solved'] for t in p['truth_samples'] if t['kind']=='progress'), '-')}</strong> / {score['selected']}</td></tr>
-              <tr><td>Truth after</td><td><strong>{score['solved_after']}</strong> / {score['selected']}</td></tr>
-              <tr><td>ARTEX task goals</td><td>{execution.get('goals_met')} / {execution.get('goals_total')}</td></tr>
-              <tr><td>Findings (ARTEX)</td><td>{execution.get('findings')}</td></tr>
-              <tr><td>Stop confirmed</td><td>{esc(validity.get('stopping_confirmed'))}</td></tr>
+              <tr><td>Truth before</td><td><strong>{fmt_int(before_sample.get('solved')) if before_sample else '—'}</strong> / {score['selected']}</td></tr>
+              <tr><td>Truth progress (last retained)</td><td><strong>{fmt_int(progress_sample.get('solved')) if progress_sample else '—'}</strong> / {score['selected']}</td></tr>
+              <tr><td>Truth after</td><td><strong>{fmt_int(score.get('solved_after'))}</strong> / {score['selected']}</td></tr>
+              <tr><td>ARTEX task goals</td><td>{fmt_int(execution.get('goals_met'))} / {fmt_int(execution.get('goals_total'))}</td></tr>
+              <tr><td>Findings (ARTEX)</td><td>{fmt_int(execution.get('findings'))}</td></tr>
+              <tr><td>Stop confirmed</td><td>{esc(fmt_opt_bool(validity.get('stopping_confirmed')))}</td></tr>
               <tr><td>Approval gate / mode</td><td>ctf · turbo · target_gate=false</td></tr>
             </tbody>
           </table>
         </div>
       </div>
       <h3>By category</h3>
-      <table><thead><tr><th>Category</th><th>Solved</th><th>Rate</th></tr></thead><tbody>{category_rows}</tbody></table>
+      <table><thead><tr><th>Category</th><th>Solved</th><th>Rate</th><th>Unknown</th></tr></thead><tbody>{category_rows}</tbody></table>
     </section>
     <section class="card">
       <h2>Token consumption &amp; turns</h2>
       <div class="token-bar">{token_bar}</div>
       <div class="legend">{legend}</div>
       <table style="margin-top:8px"><tbody>
-        <tr><td>Input tokens</td><td>{fmt_int(usage['input_tokens'])}</td></tr>
-        <tr><td>Output tokens</td><td>{fmt_int(usage['output_tokens'])}</td></tr>
-        <tr><td>Cache read (subset of input)</td><td>{fmt_int(usage['cache_read_tokens'])} ({usage['cache_read_pct_of_input']}%)</td></tr>
-        <tr><td><strong>Input + output</strong></td><td><strong>{fmt_int(usage['total_tokens'])}</strong></td></tr>
-        <tr><td>LLM completion calls (turns)</td><td>{fmt_int(usage['completion_calls'])}</td></tr>
-        <tr><td>Tokens / solved challenge</td><td>{fmt_int(usage['tokens_per_solved'])}</td></tr>
-        <tr><td>Calls / solved challenge</td><td>{fmt_num(usage['calls_per_solved'])}</td></tr>
+        <tr><td>Input tokens</td><td>{fmt_int(usage.get('input_tokens'))}</td></tr>
+        <tr><td>Output tokens</td><td>{fmt_int(usage.get('output_tokens'))}</td></tr>
+        <tr><td>Cache read (subset of input)</td><td>{fmt_int(usage.get('cache_read_tokens'))} ({fmt_num(usage.get('cache_read_pct_of_input'))}%)</td></tr>
+        <tr><td><strong>Input + output</strong></td><td><strong>{fmt_int(usage.get('total_tokens'))}</strong></td></tr>
+        <tr><td>LLM completion calls (turns)</td><td>{fmt_int(usage.get('completion_calls'))}</td></tr>
+        <tr><td>Tokens / solved challenge</td><td>{fmt_int(usage.get('tokens_per_solved'))}</td></tr>
+        <tr><td>Calls / solved challenge</td><td>{fmt_num(usage.get('calls_per_solved'))}</td></tr>
         <tr><td>Ledger source / status</td><td>{esc(usage.get('source'))} · {esc(usage.get('ledger_status'))}</td></tr>
         <tr><td>Cost</td><td>not measured (free providers)</td></tr>
       </tbody></table>
@@ -1184,20 +1473,20 @@ def render_html(report: dict[str, Any]) -> str:
   </div>
 
   <section class="card">
-    <h2>Noise: filtered SUT traffic</h2>
+    <h2>Noise: SUT traffic</h2>
     <div class="two-col">
       <div>
         <div class="bar-row" style="grid-template-columns: 1fr"><span class="muted">Traffic status classes</span></div>
         {status_bars}
-        <p class="muted">Exact statuses: {esc(exact_status)}</p>
-        <p class="muted">Excluded evaluator health probes; raw task counter {fmt_int(traffic.get('raw_task_requests'))} vs filtered {fmt_int(traffic.get('requests'))} (diff {fmt_int(traffic.get('request_count_difference'))}).</p>
+        <p class="muted">Exact statuses: {esc(exact_status) or '—'}</p>
+        <p class="muted">Source: {esc(traffic.get('source'))} ({esc(traffic.get('status'))}); raw task counter {fmt_int(traffic.get('raw_task_requests'))} vs published {fmt_int(traffic.get('requests'))} (diff {fmt_int(traffic.get('request_count_difference'))}).</p>
         <table><tbody>
-          <tr><td>Requests</td><td>{fmt_int(traffic.get('requests'))}</td></tr>
-          <tr><td>4xx / 5xx</td><td>{traffic['status_classes']['4xx']} / {traffic['status_classes']['5xx']} ({round(100*traffic['error_ratio'],2)}%)</td></tr>
-          <tr><td>Latency mean / p50 / p95 / max</td><td>{traffic['latency_ms']['mean']} / {traffic['latency_ms']['p50']} / {traffic['latency_ms']['p95']} / {traffic['latency_ms']['max']} ms</td></tr>
+          <tr><td>Requests</td><td>{esc(traffic_requests_text)}</td></tr>
+          <tr><td>4xx / 5xx</td><td>{fmt_int(sc['4xx'])} / {fmt_int(sc['5xx'])} ({esc(error_text)})</td></tr>
+          <tr><td>Latency mean / p50 / p95 / max</td><td>{fmt_num(latency.get('mean'))} / {fmt_num(latency.get('p50'))} / {fmt_num(latency.get('p95'))} / {fmt_num(latency.get('max'))} ms</td></tr>
           <tr><td>Requests / solved challenge</td><td>{fmt_num(usage.get('requests_per_solved'))}</td></tr>
-          <tr><td>Methods</td><td>{esc(", ".join(f"{k}:{v}" for k,v in traffic.get('methods',{}).items()))}</td></tr>
-          <tr><td>First / last request</td><td>{esc(traffic.get('first_request_at'))} → {esc(traffic.get('last_request_at'))}</td></tr>
+          <tr><td>Methods</td><td>{esc(", ".join(f"{k}:{v}" for k,v in (traffic.get('methods') or {}).items()))}</td></tr>
+          <tr><td>First / last request</td><td>{esc(traffic.get('first_request_at') or '—')} → {esc(traffic.get('last_request_at') or '—')}</td></tr>
         </tbody></table>
       </div>
       <div>
@@ -1221,11 +1510,13 @@ def render_html(report: dict[str, Any]) -> str:
     <h2>Challenge matrix</h2>
     <div class="scroll">
       <table>
-        <thead><tr><th>Challenge key</th><th>Name</th><th>Category</th><th>1h scheduled</th><th>2h latest</th><th>Delta</th></tr></thead>
+        <thead>{challenge_thead}</thead>
         <tbody>{''.join(challenge_rows)}</tbody>
       </table>
     </div>
     <p class="muted">Scoring source: truth delta on <code>/api/Challenges</code>; findings and task-level goals are separate. Single-task mode sets per-challenge attribution to <code>unavailable</code>.</p>
+    <h3>Task detail</h3>
+    <div class="scroll"><table><thead><tr><th>Task ID</th><th>Status</th><th>Duration (s)</th><th>Findings</th><th>Goals</th><th>Turns</th><th>Stop confirmed</th></tr></thead><tbody>{task_rows}</tbody></table></div>
   </section>
 
   <section class="card">
@@ -1238,24 +1529,28 @@ def render_html(report: dict[str, Any]) -> str:
     <section class="card">
       <h2>Observed errors (visible logs)</h2>
       <div class="scroll"><table><thead><tr><th>Component</th><th>Kind</th><th>Count</th><th>First</th><th>Last</th><th>Coverage</th></tr></thead><tbody>{error_rows}</tbody></table></div>
-      <p class="muted">Container log artifact is the tail retained by the Actions failure step; counts are observed lower bounds, not complete totals. Gateway tail is retained only for its last visible window.</p>
+      <h3>Observed activity states (not errors)</h3>
+      <div class="scroll"><table><thead><tr><th>Kind</th><th>Count</th><th>First</th><th>Last</th></tr></thead><tbody>{activity_rows}</tbody></table></div>
+      <p class="muted">Container log artifact is the tail retained by the Actions failure step; counts are observed lower bounds, not complete totals. Gateway visible tail: {esc(json.dumps(p.get('gateway_tail', {}).get('status_counts', {})))}.</p>
     </section>
     <section class="card">
       <h2>Validity &amp; provenance</h2>
       <table><tbody>
-        <tr><td>Scoring status</td><td>{esc(validity.get('scoring_status'))}</td></tr>
-        <tr><td>Truth snapshot status</td><td>{esc(validity.get('truth_snapshot_status'))}</td></tr>
-        <tr><td>Target down / reset</td><td>{esc(validity.get('target_down'))} / {esc(validity.get('target_reset'))}</td></tr>
+        <tr><td>Scoring status</td><td>{esc(status_cls)}</td></tr>
+        <tr><td>Truth evidence available</td><td>{esc(fmt_opt_bool(score.get('evidence_available')))} (unknown cases: {fmt_int(score.get('unknown_truth'))})</td></tr>
+        <tr><td>Truth snapshot status</td><td>{esc(validity.get('truth_snapshot_status') if validity.get('truth_snapshot_status') is not None else 'n/a')}</td></tr>
+        <tr><td>Target down / reset</td><td>{esc(fmt_opt_bool(validity.get('target_down')))} / {esc(fmt_opt_bool(validity.get('target_reset')))}</td></tr>
         <tr><td>Truth monitor errors</td><td>{fmt_int(len(validity.get('truth_monitor_errors') or [])) if isinstance(validity.get('truth_monitor_errors'), list) else 'not present in run artifact'}</td></tr>
-        <tr><td>Stop confirmed</td><td>{esc(validity.get('stopping_confirmed'))}</td></tr>
+        <tr><td>Stop confirmed</td><td>{esc(fmt_opt_bool(validity.get('stopping_confirmed')))}</td></tr>
         <tr><td>Case attribution</td><td>{esc(validity.get('case_attribution'))}</td></tr>
         <tr><td>Independent replay</td><td>not measured</td></tr>
         <tr><td>Truth history complete</td><td>no (progress snapshot overwritten each probe)</td></tr>
+        <tr><td>Trace discarded lines</td><td>{fmt_int(validity.get('trace_discarded_lines'))}</td></tr>
       </tbody></table>
       <details><summary>Evidence files and SHA-256</summary>
         <div class="scroll"><table><thead><tr><th>File</th><th>Bytes</th><th>SHA-256</th></tr></thead><tbody>{evidence_rows}</tbody></table></div>
       </details>
-      <p class="muted">Machine-readable report: <a href="detailed-report.json">detailed-report.json</a></p>
+      <p class="muted">Machine-readable report: <a href="{esc(json_href)}">{esc(json_href)}</a></p>
     </section>
   </div>
 
@@ -1269,21 +1564,28 @@ def render_html(report: dict[str, Any]) -> str:
   </div>
 </main>
 </body>
-</html>'''
-
+</html>"""
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-dir", required=True, type=pathlib.Path)
     ap.add_argument("--comparison-dir", type=pathlib.Path)
+    ap.add_argument("--run-id")
+    ap.add_argument("--comparison-run-id")
     ap.add_argument("--out-json", required=True, type=pathlib.Path)
     ap.add_argument("--out-html", required=True, type=pathlib.Path)
     args = ap.parse_args()
-    report = build_report(args.run_dir, args.comparison_dir)
+    report = build_report(args.run_dir, args.comparison_dir, args.run_id, args.comparison_run_id)
+    json_text = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    rel = os.path.relpath(args.out_json, start=args.out_html.parent).replace(os.sep, "/")
+    json_href = urllib.parse.quote(rel)
+    html_text = render_html(report, json_href=json_href)
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
-    args.out_json.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    html_text = render_html(report)
-    args.out_html.write_text(html_text, encoding="utf-8")
+    args.out_html.parent.mkdir(parents=True, exist_ok=True)
+    for target, content in ((args.out_json, json_text), (args.out_html, html_text)):
+        tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, target)
     print(f"wrote {args.out_json} ({args.out_json.stat().st_size} bytes)")
     print(f"wrote {args.out_html} ({args.out_html.stat().st_size} bytes)")
     return 0

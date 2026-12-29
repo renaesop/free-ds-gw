@@ -173,11 +173,32 @@ python3 nightly/report.py \
   --out-html /path/to/latest-run/detailed-report.html
 ```
 
+Requirements and semantics:
+
+- `--run-dir` must contain exactly one `*-results.json` when `--run-id` is not
+  passed; if multiple runs exist, select one with `--run-id <id>` (and
+  `--comparison-run-id <id>` for the baseline). The selected run ID binds its
+  trace/SUT/truth/log files; `workflow-meta.json` and `run-<workflow_run_id>.log`
+  are used when present.
+- Truth is tri-state (`true`/`false`/`null`). A missing or partially null
+  `truth-after` snapshot yields `evidence_available=false`, `scoring_status=invalid`
+  and no pass-rate or comparison-gain claim; evaluator raw fields are preserved
+  separately rather than converted to `false`.
+- If the SUT access log is missing, traffic falls back to `metrics.noise` with
+  source/status recorded and latency/buckets left empty/null; missing SUT data is
+  never reported as zero requests. Malformed JSONL/trace lines are counted and
+  skipped; physical line numbers are kept for evidence references.
+- Comparison deltas only use keys selected in both runs and both evidence-valid
+  runs; keys not selected in one run are listed separately. Two single-sample
+  runs with different framework commits are not causal attribution.
+- HTML output escapes dynamic content, validates numeric formatting, writes via
+  temp-file replace, and links to the JSON output using a relative encoded path.
+
 The report separates truth-delta challenge scoring from task-level goal/finding
 completion, includes core metrics (pass rate, tokens, turns, noise/latency),
 15-minute traffic buckets, 30-minute phases, execution key nodes with evidence
-references, observed visible-log errors, comparison deltas, limitations and
-artifact SHA-256 provenance.
+references, observed visible-log errors and activity states, comparison deltas,
+limitations and artifact SHA-256 provenance.
 
 ## Local run
 
