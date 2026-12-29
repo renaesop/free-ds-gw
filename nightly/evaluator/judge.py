@@ -560,6 +560,8 @@ def sut_stats_between(log_path: pathlib.Path, start_line: int) -> dict[str, Any]
                     rec = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if rec.get("probe") == "1":
+                    continue  # evaluator health probes are not target traffic
                 stats["lines"].append(rec)
                 stats["requests"] += 1
                 try:
