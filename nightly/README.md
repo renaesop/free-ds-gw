@@ -234,11 +234,13 @@ Workflow behavior in `.github/workflows/artex-nightly.yml`:
    effective gateway policy file (never secrets).
 2. `archive` runs on default-branch `schedule`/`workflow_dispatch` for
    non-cancelled runs even when evaluation exits 4/fails. It runs on a separate
-   runner without the `nightly-build` environment secrets, validates the
-   downloaded artifact (regular files only, filename allowlist, size/count
-   limits; rejects symlinks and extra files), projects it with
-   `nightly/public_report.py archive`, writes the immutable summary/run pages
-   and pushes to `reports` with ordinary push (no force push). Existing
+   runner without the `nightly-build` environment secrets. It selects the
+   highest unexpired `artex-nightly-<run_id>-<attempt>` artifact for this
+   workflow run (so an archive-only rerun still picks the original evaluation
+   attempt), validates the downloaded artifact (regular files only, filename
+   allowlist, size/count limits; rejects symlinks and extra files), projects it
+   with `nightly/public_report.py archive`, writes the immutable summary/run
+   pages and pushes to `reports` with ordinary push (no force push). Existing
    same-path summaries with identical content are skipped; differing content is
    a conflict. Push conflicts retry from the latest branch tip. Missing
    artifacts or parse failures archive a status-only placeholder record instead
@@ -262,21 +264,32 @@ State dimensions are kept separate:
   version, allow_paid, gateway policy hash) plus framework/ARTEX SHA; missing
   metadata is not treated as matching. `per_case` selection order is part of
   the suite hash.
+- All attempts remain in history, but default baselines/trends count only
+  attempt 1; rerun attempts are shown in a separate section. Summaries missing
+  required metadata are marked `metadata_incomplete`, excluded from baselines
+  and never grouped with complete runs.
 - Baselines use the previous 14 same-strict-group eligible scheduled runs in a
   28-day window, minimum 7 samples, median; the current run is excluded.
   Initial alerts: pass-rate drop ≥10 pp, tokens or turns ≥25% above median,
   4xx+5xx ratio +10 pp with ≥100 requests, 5xx ratio +10 pp separately,
   target reset/invalid evidence/report failure immediately. A second
   consecutive same-direction breach is escalated in the Actions step summary
-  and site (alerts do not block CI).
+  and site (alerts do not block CI). The default baseline excludes execution
+  failures (e.g. exit 4 timeouts), while score-eligible fixed-budget outcomes
+  remain visible with their timeout/exit markers.
 
 Local test commands:
 
 ```bash
 python3 nightly/public_report.py validate --artifact-dir /path/to/run
-python3 nightly/public_report.py project --run-dir /path/to/run --out-dir /tmp/public   --workflow-run-id 123 --run-attempt 1 --event schedule --repository owner/repo
-python3 nightly/public_report.py archive --artifact-dir /path/to/run   --reports-dir /tmp/reports-worktree --workflow-run-id 123 --run-attempt 1   --event schedule --repository owner/repo --exit-code 4   --workflow-conclusion failure --run-id <evaluation-run-id>
-python3 nightly/public_report.py build-site --reports-dir /tmp/reports-worktree   --out-site /tmp/site --summary-md /tmp/step-summary.md
+python3 nightly/public_report.py project --run-dir /path/to/run --out-dir /tmp/public \
+  --workflow-run-id 123 --run-attempt 1 --event schedule --repository owner/repo
+python3 nightly/public_report.py archive --artifact-dir /path/to/run \
+  --reports-dir /tmp/reports-worktree --workflow-run-id 123 --run-attempt 1 \
+  --event schedule --repository owner/repo --exit-code 4 \
+  --workflow-conclusion failure --run-id <evaluation-run-id>
+python3 nightly/public_report.py build-site --reports-dir /tmp/reports-worktree \
+  --out-site /tmp/site --summary-md /tmp/step-summary.md
 ```
 
 ## Local run
