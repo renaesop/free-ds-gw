@@ -149,7 +149,11 @@ services:
     mem_limit: 512m
     cpus: 0.5
     pids_limit: 256
-    restart: "no"
+    # Deliberate RCE/DoS payloads can crash the distroless Node target (for
+    # example spawnSync /bin/sh ENOENT thrown from notevil). Restart the same
+    # container so its writable data/juiceshop.sqlite state is kept; bounded
+    # retries avoid a permanent crash loop.
+    restart: on-failure:5
     logging: *default-logging
 
   sut:

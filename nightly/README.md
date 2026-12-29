@@ -195,6 +195,11 @@ Notes:
   containers), matching the dev/degraded mode requested for nightly runs.
 - The OTel Demo (`shop.eval.local`) is a reserved route; the default nightly scope
   is Juice Shop + the 19 current server-side keys matching the plan (with the `paybackTimeChallenge` note above), as in Phase 1/2 of the plan.
+- Juice Shop uses `restart: on-failure:5`: its image is distroless and an RCE/DoS
+  payload can terminate the Node process; restarting the same container preserves
+  the writable `data/juiceshop.sqlite` state. A hang/504 (process still alive) is
+  not fixed by Docker restart; the evaluator truth monitor records the outage and
+  marks scoring provisional/invalid if needed.
 
 ## GitHub Actions
 
