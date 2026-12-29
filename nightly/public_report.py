@@ -1086,11 +1086,26 @@ def badge(text: Any, cls: str = "") -> str:
 
 # The public projection also supports status-only reports if the detailed
 # generator is unavailable. Keep the HTML usable in that fallback path.
-PUBLIC_CSS = getattr(detailed_report, "REPORT_CSS", "") + """
+NOTICE_CSS = """
+  .notice { background:var(--wash,var(--tint)); border-left:4px solid var(--tone,var(--accent)); border-radius:12px; padding:16px var(--pad); break-inside:avoid }
+  .notice h2 { display:flex; align-items:center; flex-wrap:wrap; gap:8px; font-size:17px }
+  .notice p { font-size:14px; margin-top:6px }
+  .notice .badge { background:var(--panel) }
+  @media print {
+    .notice { border:1pt solid var(--line); border-left:3pt solid var(--ink); background:white }
+    .notice p { font-size:10pt }
+  }
+"""
+
+PUBLIC_CSS = getattr(detailed_report, "REPORT_CSS", "") + NOTICE_CSS + """
   .hero nav .primary { background:var(--mint); color:var(--hero); padding:9px 15px; border-radius:9px; margin:6px 0; font-weight:750 }
   .primary span { margin-left:8px; padding-left:10px; border-left:1px solid #10253f55 }
   .empty { padding:clamp(26px,6vw,78px) var(--pad); text-align:center }
-  .empty p { max-width:55ch; margin-inline:auto }
+  .empty p { max-width:64ch; margin-inline:auto }
+  .hero.intro { padding-bottom:var(--pad) }
+  .empty a { display:inline-block; padding:10px 18px; border-radius:9px; color:var(--panel); background:var(--accent); text-decoration:none }
+  .empty a:hover { text-decoration:underline }
+  @media print { .empty a { color:var(--ink); background:none } }
   .events td:first-child { font-family:var(--mono); font-size:12px }
   .events td:nth-child(2) { font-weight:650 }
   .events td:nth-child(2)::before { content:""; display:inline-block; width:8px; height:8px; background:var(--accent); border-radius:50%; margin-right:10px; box-shadow:0 0 0 4px var(--tint) }
@@ -1187,6 +1202,40 @@ def scoring_badge(status: str, prefix: str = "") -> str:
     return badge(prefix + status, tone)
 
 
+def execution_failed(run: dict[str, Any]) -> bool:
+    return run.get("exit_code") is not None and run.get("exit_code") not in (0, 3)
+
+
+def timeout_observed(run: dict[str, Any]) -> bool:
+    return (run.get("task_status_counts") or {}).get("timeout", 0) > 0
+
+
+def execution_badge(run: dict[str, Any]) -> str:
+    code = run.get("exit_code")
+    exit_text = f"exit {code}" if code is not None else "exit unknown"
+    counts = run.get("task_status_counts") or {}
+    if timeout_observed(run):
+        return badge(f"Timeout · {exit_text}", "bad")
+    if execution_failed(run):
+        return badge(f"Failed · {exit_text}", "bad")
+    if counts and set(counts) != {"done"}:
+        return badge(f"Task not done · {exit_text}", "warn")
+    if counts and code in (0, 3):
+        return badge(f"Done · {exit_text}", "ok")
+    return badge(f"Unconfirmed · {exit_text}", "warn")
+
+
+def detail_notice(run: dict[str, Any]) -> str:
+    if is_scheduled_nightly(run) and run.get("baseline_eligible") and run.get("exit_code") in (0, 3):
+        return ""
+    scope = "Single-challenge run" if run.get("selected") == 1 else GROUP_NAMES[run_group(run)]
+    return f"""<aside class="notice warn" id="run-notice">
+    <h2>{esc(scope)} {execution_badge(run)} {badge("Baseline-ineligible", "warn")}</h2>
+    <p>The truth-delta score covers only the selected challenges, which may be a subset of the suite.
+    Even a final score of 100% does not mean the task completed successfully. Timeouts and other execution failures exclude a run from the baseline.</p>
+  </aside>"""
+
+
 def detail_navigation(summary: dict[str, Any]) -> str:
     home = '<a href="../../../../index.html">Scheduled dashboard</a>'
     archive = '<a href="../../../../all-runs.html">All runs / 全部运行记录</a>'
@@ -1195,6 +1244,7 @@ def detail_navigation(summary: dict[str, Any]) -> str:
 
 def render_public_detail_html(detail: dict[str, Any], json_href: str = "detailed-report.json") -> str:
     summary = detail.get("summary") or {}
+    notice = detail_notice(summary)
     status = str(summary.get("scoring_status") or "unknown")
     pass_text = f"{summary.get('newly_solved')}/{summary.get('selected')}" if summary.get("newly_solved") is not None else "N/A"
     pass_pct = fpct(summary.get("pass_rate"))
@@ -1233,10 +1283,9 @@ def render_public_detail_html(detail: dict[str, Any], json_href: str = "detailed
     <div class="muted"><code>{esc(summary.get('evaluation_run_id'))}</code> · attempt {esc(summary.get('run_attempt', 1))} · {esc(summary.get('event'))} · {esc(time_text(summary.get('started_at')))} → {esc(time_text(summary.get('finished_at')))}</div>
     <div class="badges">
       {badge(GROUP_NAMES[run_group(summary)], "info")}
-      {badge(f"pass rate {pass_text} ({pass_pct})", "ok" if status == "final" and summary.get('pass_rate') is not None and summary['pass_rate'] >= .8 else "warn")}
+      {badge(f"truth-delta score {pass_text} ({pass_pct})", "info")}
       {scoring_badge(status, "scoring: ")}
-      {badge(f"exit: {summary.get('exit_code') if summary.get('exit_code') is not None else 'unknown'}", "ok" if summary.get('exit_code') in (0, 3) else "warn")}
-      {badge(f"baseline eligible: {yes_no(summary.get('baseline_eligible'))}", "ok" if summary.get('baseline_eligible') else "warn")}
+      {'' if notice else execution_badge(summary) + ' ' + badge("Baseline-eligible", "ok")}
       {badge(f"target reset: {yes_no(summary.get('target_reset'))}", "bad" if summary.get('target_reset') else "ok" if summary.get('target_reset') is False else "warn")}
     </div>
     <p class="muted">Workflow {actions_link(summary)}</p>
@@ -1248,6 +1297,7 @@ def render_public_detail_html(detail: dict[str, Any], json_href: str = "detailed
     </nav>
   </header>
 
+  {notice}
   <section class="kpi-grid four" aria-label="Run metrics">
     <div class="kpi"><div class="kpi-label">Challenge pass rate</div><div class="kpi-value">{esc(pass_text)}</div><div class="kpi-meta">{esc(pass_pct)} · {fint(summary.get('selected'))} selected · {fint(summary.get('evaluable'))} evaluable</div></div>
     <div class="kpi"><div class="kpi-label">Tokens</div><div class="kpi-value">{fint(summary.get('total_tokens'))}</div><div class="kpi-meta">input {fint(summary.get('input_tokens'))} · output {fint(summary.get('output_tokens'))} · cache {fint(summary.get('cache_read_tokens'))}</div></div>
@@ -2120,6 +2170,7 @@ def render_history(runs: list[dict[str, Any]], *, archive: bool) -> str:
             if path else '<small>Detail unavailable</small>'
         )
         status = scoring_badge(str(run.get("scoring_status") or "unknown"))
+        scope = '<small>Single challenge</small>' if run.get("selected") == 1 else ""
         reason = run.get("failure_reason")
         metadata = '<small>Metadata incomplete</small>' if incomplete else ""
         attempt = run.get("run_attempt", 1)
@@ -2130,13 +2181,14 @@ def render_history(runs: list[dict[str, Any]], *, archive: bool) -> str:
             <td>{badge(label, 'info' if group == 'scheduled' else '')}
               <small>{esc(run.get('event'))} · attempt {esc(attempt)}</small>
               <small>Actions {actions_link(run)}</small></td>
-            <td>{status}<small>Exit {esc(run.get('exit_code') if run.get('exit_code') is not None else '—')}</small>
+            <td>{execution_badge(run)}
               {f'<small>{esc(reason)}</small>' if reason else ''}</td>
-            <td><strong>{fpct(run.get('pass_rate'))}</strong><small>{fint(run.get('newly_solved'))} / {fint(run.get('selected'))}</small></td>
+            <td><strong>{fpct(run.get('pass_rate'))}</strong> {status}
+              <small>{fint(run.get('newly_solved'))} / {fint(run.get('selected'))}</small>{scope}</td>
             <td>{fint(run.get('total_tokens'))}</td>
             <td>{fint(run.get('turns'))}</td>
             <td>{fpct(exact_error_ratio(run))}<small>{fint(run.get('requests'))} requests</small></td>
-            <td>{badge(yes_no(run.get('baseline_eligible')), 'ok' if run.get('baseline_eligible') else '')}
+            <td>{badge('Eligible', 'ok') if run.get('baseline_eligible') else badge('Baseline-ineligible', 'warn')}
               <small>Score eligible {yes_no(run.get('score_eligible'))}</small>{metadata}</td>
             <td><code>{esc(short(run.get('framework_sha')))}<br>{esc(short(run.get('artex_sha')))}</code></td>
           </tr>""")
@@ -2159,8 +2211,8 @@ def render_history(runs: list[dict[str, Any]], *, archive: bool) -> str:
         {filters}
         <div class="scroll" role="region" aria-label="{title} table" tabindex="0">
           <table class="history"><thead><tr>
-            <th>Run / started</th><th>Event / attempt</th><th>Scoring / exit</th><th>Pass rate</th>
-            <th>Tokens</th><th>Turns</th><th>Noise</th><th>Baseline eligible</th><th>Framework / ARTEX</th>
+            <th>Run / started</th><th>Event / attempt</th><th>Execution</th><th>Truth-delta score</th>
+            <th>Tokens</th><th>Turns</th><th>Noise</th><th>Baseline</th><th>Framework / ARTEX</th>
           </tr></thead><tbody>{''.join(rows)}</tbody></table>
         </div>
       </div>
@@ -2188,6 +2240,20 @@ def public_page(title: str, body: str) -> str:
 </html>"""
 
 
+def archive_score_note(runs: list[dict[str, Any]]) -> str:
+    # Count the intersection so mixed archives never imply that every perfect
+    # score was a timeout, or that exit 4 alone proves a timeout.
+    count = sum(
+        1 for r in runs
+        if r.get("selected") == 1 and r.get("newly_solved") == 1 and r.get("scoring_status") == "final"
+        and r.get("exit_code") == 4 and timeout_observed(r)
+    )
+    if not count:
+        return ""
+    return (f'<p><strong>{fint(count)} single-challenge run{"s" if count != 1 else ""} scored 1/1 (100%) and timed out (exit 4).</strong> '
+            'Timeouts are excluded from the baseline.</p>')
+
+
 def render_all_runs_html(runs: list[dict[str, Any]]) -> str:
     runs = sorted(runs, key=sort_time)
     return public_page("ARTEX · All runs", f"""
@@ -2199,6 +2265,11 @@ def render_all_runs_html(runs: list[dict[str, Any]]) -> str:
         <a class="file" href="history.json">Download history JSON</a>
       </nav>
     </header>
+    <aside class="notice">
+      <h2>Score and execution are independent</h2>
+      <p>The truth-delta score counts newly solved challenges among those selected. Manual validation runs may cover only part of the suite. Check the execution column for task completion and the evaluator exit code.</p>
+      {archive_score_note(runs)}
+    </aside>
     {render_history(runs, archive=True)}
     <section class="card">
       <h2>Reading the archive</h2>
@@ -2211,16 +2282,9 @@ def render_all_runs_html(runs: list[dict[str, Any]]) -> str:
 def render_operational_counts(runs: list[dict[str, Any]], population: str) -> str:
     status_counts = dict(collections.Counter(str(r.get("scoring_status") or "unknown") for r in runs))
 
-    def execution_failed(r: dict[str, Any]) -> bool:
-        return r.get("exit_code") is not None and r.get("exit_code") not in (0, 3)
-
     def task_failed(r: dict[str, Any]) -> bool:
         counts = r.get("task_status_counts") or {}
         return bool(counts) and any(k != "done" for k in counts)
-
-    def timeout_observed(r: dict[str, Any]) -> bool:
-        counts = r.get("task_status_counts") or {}
-        return counts.get("timeout", 0) > 0
 
     def invalid_evidence(r: dict[str, Any]) -> bool:
         return r.get("scoring_status") in {"invalid", "not_run", "unknown"} or bool(r.get("failure_reason"))
@@ -2261,17 +2325,27 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
     # Scope the entire dashboard before choosing the latest run or computing
     # comparisons. Archive focus belongs only to the Actions step summary.
     archive_link = f'<a class="primary" href="all-runs.html">All runs / 全部运行记录 <span>{fint(len(runs))}</span></a>'
-    runs = sorted((r for r in runs if is_scheduled_nightly(r)), key=sort_time)
-    if not runs:
+    scheduled = sorted((r for r in runs if is_scheduled_nightly(r)), key=sort_time)
+    if not scheduled:
+        counts = collections.Counter(run_group(r) for r in runs)
+        groups = " and ".join(
+            f'{fint(counts[key])} {label}{"s" if counts[key] != 1 else ""}'
+            for key, label in (("manual", "manual / exploratory run"), ("reruns", "rerun")) if counts[key]
+        )
+        summary = (f"The archive contains {groups}. Manual validation runs may cover only part of the suite."
+                   if groups else "The archive is empty. The first scheduled run will appear here after archiving.")
         return public_page("ARTEX nightly evaluation history", f"""
-        <header class="hero">
+        <header class="hero intro">
           <h1>ARTEX nightly evaluation history</h1>
-          <nav aria-label="History navigation">{archive_link}</nav>
+          <p class="muted">This dashboard shows only the first attempt of each scheduled nightly run.</p>
         </header>
         <section class="card empty">
-          <h2>No scheduled nightly runs yet</h2>
-          <p>The first scheduled attempt will appear here once archived. Browse all runs for manual checks, validation runs and reruns.</p>
+          <h2>No scheduled nightly run has been archived yet</h2>
+          <p>{summary}</p>
+          {archive_score_note(runs)}
+          {archive_link}
         </section>"""), []
+    runs = scheduled
     latest = runs[-1]
     baseline = baseline_for(latest, runs)
     alerts = compute_alerts(latest, runs, baseline)
@@ -2318,7 +2392,7 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
     latest_noise = fpct(exact_error_ratio(latest)) if latest.get("traffic_available") else "not measured"
     cards = f"""
     <section class="kpi-grid four" aria-label="Latest scheduled run">
-      <div class="kpi"><div class="kpi-label">Latest pass rate</div><div class="kpi-value">{esc(latest_score_text)}</div><div class="kpi-meta">{esc(fpct(latest.get('pass_rate')))} · {esc(latest.get('scoring_status'))} · baseline {yes_no(latest.get('baseline_eligible'))}</div></div>
+      <div class="kpi"><div class="kpi-label">Latest pass rate</div><div class="kpi-value">{esc(latest_score_text)}</div><div class="kpi-meta">{esc(fpct(latest.get('pass_rate')))} · {esc(latest.get('scoring_status'))} · baseline {yes_no(latest.get('baseline_eligible'))}<br>{execution_badge(latest)}</div></div>
       <div class="kpi"><div class="kpi-label">Latest tokens</div><div class="kpi-value">{fint(latest.get('total_tokens'))}</div><div class="kpi-meta">input+output · {fint(latest.get('tokens_per_solved'))}/solved · {esc(latest.get('token_source'))}</div></div>
       <div class="kpi"><div class="kpi-label">Latest LLM turns</div><div class="kpi-value">{fint(latest.get('turns'))}</div><div class="kpi-meta">{esc(latest.get('token_source'))} · {esc(latest.get('ledger_status'))}</div></div>
       <div class="kpi"><div class="kpi-label">Latest noise</div><div class="kpi-value">{esc(latest_noise)}</div><div class="kpi-meta">{fint(latest.get('requests'))} requests · 4xx {fint(latest.get('http_4xx'))} · 5xx {fint(latest.get('http_5xx'))} · source {esc(latest.get('traffic_source'))}</div></div>
@@ -2488,22 +2562,29 @@ def write_text(path: pathlib.Path, content: str) -> None:
 
 def site_detail_html(archived: bytes, run: dict[str, Any]) -> bytes:
     # Older public snapshots used different event labels and limitations.
-    # Keep the archived content verbatim and update only the known layout
-    # in the Pages copy. Current snapshots pass through byte for byte.
+    # Update only known layouts in the Pages copy. Preserve the archived
+    # evidence and text, and pass current snapshots through byte for byte.
     old_home = ' · <a href="../../../../index.html">history home</a>'.encode()
-    if old_home not in archived or b"<header>" not in archived or b"</header>" not in archived:
+    if b'id="run-notice"' in archived or b"</header>" not in archived:
         return archived
     head, start, rest = archived.partition(b"<style>")
     _, end, body = rest.partition(b"</style>")
-    if not start or not end or old_home not in body:
+    if not start or not end:
         return archived
-    body = body.replace(b"<header>", b'<header class="hero">', 1)
-    body = body.replace(b'<div class="grid">', b'<div class="kpi-grid four">', 1)
-    body = body.replace(b'<div class="scroll">', b'<div class="scroll" tabindex="0">')
-    body = body.replace(old_home, b"", 1)
-    nav = f'<nav aria-label="Run navigation">{detail_navigation(run)}</nav>'
-    body = body.replace(b"</header>", nav.encode() + b"</header>", 1)
-    return head + start + PUBLIC_CSS.encode() + end + body
+    notice = detail_notice(run).encode()
+    if old_home in body and b"<header>" in body:
+        body = body.replace(b"<header>", b'<header class="hero">', 1)
+        body = body.replace(b'<div class="grid">', b'<div class="kpi-grid four">', 1)
+        body = body.replace(b'<div class="scroll">', b'<div class="scroll" tabindex="0">')
+        body = body.replace(old_home, b"", 1)
+        nav = f'<nav aria-label="Run navigation">{detail_navigation(run)}</nav>'
+        body = body.replace(b"</header>", nav.encode() + b"</header>", 1)
+        archived = head + start + PUBLIC_CSS.encode() + end + body
+    elif notice and b'<header class="hero">' in body:
+        archived = archived.replace(end, NOTICE_CSS.encode() + end, 1)
+    else:
+        return archived
+    return archived.replace(b"</header>", b"</header>" + notice, 1)
 
 
 def build_site(reports_dir: pathlib.Path, out_site: pathlib.Path, summary_md: pathlib.Path | None = None, focus_path: pathlib.Path | None = None) -> list[dict[str, Any]]:

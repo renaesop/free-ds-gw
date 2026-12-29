@@ -215,8 +215,23 @@ orphan `reports` branch with GitHub Pages (Actions deployment mode):
   `detailed-report.json` — public per-run detail: metrics, challenge states,
   enum timeline events, evidence type/size/SHA-256, and a validated public
   Actions run link.
-- Pages build output: `index.html`, `history.json`, `history/YYYY.json`,
-  `runs/...` copied from the branch.
+- Pages builds the [nightly dashboard](https://renaesop.github.io/free-ds-gw/)
+  (`index.html`) from scheduled first attempts only. [All runs](https://renaesop.github.io/free-ds-gw/all-runs.html),
+  `history.json` and `history/YYYY.json` include manual attempts and reruns.
+  Before the first nightly archive, the dashboard summarizes the archive and
+  links to All runs. Pages adds navigation and notices to older run pages
+  without changing the archived HTML or per-run JSON.
+
+**Truth-delta score and execution status are independent.** The score counts
+newly solved challenges among the selected keys. Manual validation runs may
+cover only part of the suite. Each current public smoke test selected one
+challenge and scored `1/1` (100%, `final`), yet the task timed out at 60
+seconds (exit 4, `baseline_eligible=false`). The task status identifies the
+timeout. Exit 4 alone can also indicate other execution failures.
+
+This prototype implements part of the regression system proposed in
+[ARTEX #1301](https://github.com/BaaRai/ARTEX/issues/1301). The issue should
+remain open.
 
 The public projection is an explicit allowlist (`nightly/public_report.py`).
 The Actions artifact is built on the evaluation runner as a strictly allowlisted
@@ -299,7 +314,7 @@ State dimensions are kept separate:
   metadata is not treated as matching. `per_case` selection order is part of
   the suite hash.
 - All attempts remain in history, but default baselines/trends count only
-  attempt 1; rerun attempts are shown in a separate section. Summaries missing
+  scheduled attempt 1. The Reruns filter shows later attempts. Summaries missing
   required metadata are marked `metadata_incomplete`, excluded from baselines
   and never grouped with complete runs. Pages latest ordering is chronological;
   archive focus only affects the Actions step summary. Homepage trends pool only

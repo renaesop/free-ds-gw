@@ -95,7 +95,11 @@ Latest full 19-challenge Juice Shop runs (truth-delta scoring from `/api/Challen
 | [Actions #52445481894](https://github.com/renaesop/free-ds-gw/actions/runs/52445481894) | manual / 2h | 17 / 19 | 89.47% | 1,258 | 78,399,696 / 473,076 / 72,008,768 | 7,231.26 s | timeout (exit 4), scoring `final`, stop confirmed; unresolved `noSqlCommandChallenge`, `ssrfChallenge`; SUT 1,110 requests, 40.99% 4xx+5xx |
 | [Actions #52424870507](https://github.com/renaesop/free-ds-gw/actions/runs/52424870507) | schedule / 1h | 11 / 19 | 57.89% | 456 | 25,957,844 / 181,326 / 23,774,400 | 3,327.87 s | done, scoring `final`, task goals 1/1; SUT 468 requests, 33.12% 4xx+5xx |
 
-The public dashboard only shows scheduled nightly runs (first attempts); manual and validation/smoke runs are grouped under **All runs** (`all-runs.html`). So far the strict archive contains only pipeline validation/smoke runs: manual 1-challenge, 60-second-timeout runs each scored `1/1` (`final`, exit 4, `baseline_eligible=false`) while verifying the evaluator, evidence snapshots, archiving, and Pages publication chain. The full-suite rows above predate the current per-case snapshot schema and are not included in the baseline-eligible history. New scheduled nightly runs will fill the scheduled dashboard with strict, comparable observations.
+The [nightly dashboard](https://renaesop.github.io/free-ds-gw/) shows only first attempts of scheduled runs. [All runs](https://renaesop.github.io/free-ds-gw/all-runs.html) also includes manual runs and retries. Manual validation may cover only part of the suite.
+
+**The truth-delta score and execution status are independent.** Each of the current public smoke tests selected one challenge and scored `1/1` (100%, `final`). The task still timed out at 60 seconds (exit 4), so each run is excluded from the baseline (`baseline_eligible=false`). These runs tested the evaluator, immutable evidence snapshots, archiving and Pages publication. The full-suite runs above predate the current per-case snapshot schema and are also excluded from the baseline.
+
+This prototype covers only part of the regression system proposed in [ARTEX #1301](https://github.com/BaaRai/ARTEX/issues/1301). The issue should remain open.
 
 ## Build from source or load an offline image
 
