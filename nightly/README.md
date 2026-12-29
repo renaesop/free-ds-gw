@@ -159,6 +159,26 @@ The report includes:
 - ARTEX build/version info (including the actual fetched commit SHA), active LLM
   profile, missing truth keys, selection/execution failures and errors.
 
+## Detailed JSON / HTML report
+
+`nightly/report.py` builds a detailed JSON + standalone HTML report from a run
+directory (results, trace, truth snapshots, SUT log, optional workflow log and
+`workflow-meta.json`), optionally comparing a baseline run:
+
+```bash
+python3 nightly/report.py \
+  --run-dir /path/to/latest-run \
+  --comparison-dir /path/to/baseline-run \
+  --out-json /path/to/latest-run/detailed-report.json \
+  --out-html /path/to/latest-run/detailed-report.html
+```
+
+The report separates truth-delta challenge scoring from task-level goal/finding
+completion, includes core metrics (pass rate, tokens, turns, noise/latency),
+15-minute traffic buckets, 30-minute phases, execution key nodes with evidence
+references, observed visible-log errors, comparison deltas, limitations and
+artifact SHA-256 provenance.
+
 ## Local run
 
 Requirements: Docker Engine with Compose v2, Linux recommended (GitHub Actions uses
