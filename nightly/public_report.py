@@ -370,6 +370,22 @@ def fallback_summary(
     return summary
 
 
+REQUIRED_METADATA_FIELDS = (
+    "framework_sha", "artex_sha", "target_digest", "model", "gateway_policy_hash",
+    "case_mode", "goal_mode", "task_timeout_sec", "case_timeout_sec", "total_budget_sec",
+    "scoring_version",
+)
+
+
+def summary_metadata_complete(summary: dict[str, Any]) -> bool:
+    if not summary.get("selected_keys"):
+        return False
+    for field in REQUIRED_METADATA_FIELDS:
+        if summary.get(field) is None:
+            return False
+    return True
+
+
 def base_summary(**kwargs: Any) -> dict[str, Any]:
     keys = kwargs.get("selected_keys") or []
     case_mode = kwargs.get("case_mode")
@@ -512,6 +528,9 @@ def base_summary(**kwargs: Any) -> dict[str, Any]:
         else None
     )
     summary["actions_url"] = public_actions_url(kwargs.get("repository"), workflow_run_id)
+    if not summary_metadata_complete(summary):
+        summary["baseline_eligible"] = False
+        summary["baseline_reasons"] = sorted(set(summary["baseline_reasons"] + ["metadata_incomplete"]))
     return summary
 
 
@@ -1155,12 +1174,20 @@ def validate_summary(obj: Any) -> dict[str, Any]:
     )
     # Recompute derived eligibility using the preserved raw provenance.
     clean["score_eligible"] = bool(obj.get("score_eligible")) and clean["scoring_status"] == "final" and clean["truth_snapshot_status"] == "ok" and clean["newly_solved"] is not None and clean["pass_rate"] is not None
-    clean["baseline_eligible"] = bool(obj.get("baseline_eligible")) and clean["score_eligible"]
-    clean["baseline_reasons"] = sorted({r for r in (obj.get("baseline_reasons") or []) if isinstance(r, str) and SAFE_ENUM_RE.fullmatch(r)})
+    reasons = {r for r in (obj.get("baseline_reasons") or []) if isinstance(r, str) and SAFE_ENUM_RE.fullmatch(r)}
+    if not summary_metadata_complete(clean):
+        reasons.add("metadata_incomplete")
+        clean["baseline_eligible"] = False
+    else:
+        clean["baseline_eligible"] = bool(obj.get("baseline_eligible")) and clean["score_eligible"]
+    clean["baseline_reasons"] = sorted(reasons)
     return clean
 
 
 def config_key(summary: dict[str, Any], *, strict: bool = True) -> str:
+    if not summary_metadata_complete(summary):
+        marker = f"incomplete:{summary.get('evaluation_run_id')}:{summary.get('run_attempt')}:{summary.get('started_at')}"
+        return hashlib.sha256(marker.encode("utf-8")).hexdigest()
     base = {
         "event": summary.get("event"),
         "case_mode": summary.get("case_mode"),
@@ -1192,14 +1219,33 @@ def median_or_none(values: list[float | int | None]) -> float | None:
     return round(statistics.median(vals), 2)
 
 
+def same_run(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    return (
+        a.get("evaluation_run_id") == b.get("evaluation_run_id")
+        and a.get("run_attempt") == b.get("run_attempt")
+        and a.get("started_at") == b.get("started_at")
+    )
+
+
 def baseline_for(summary: dict[str, Any], all_runs: list[dict[str, Any]]) -> dict[str, Any]:
     current_time = parse_timestamp(summary.get("started_at"))
     group = config_key(summary, strict=True)
     candidates: list[dict[str, Any]] = []
+    if not summary_metadata_complete(summary):
+        return {
+            "group": group, "available": False, "samples": 0, "min_samples": 7,
+            "window_days": 28, "max_samples": 14, "reason": "metadata_incomplete",
+            "medians": {"pass_rate": None, "total_tokens": None, "turns": None, "error_ratio": None, "requests": None, "http_5xx": None},
+            "baseline_run_ids": [],
+        }
     if current_time is not None:
         lower = current_time - dt.timedelta(days=28)
         for other in all_runs:
-            if other is summary or other.get("started_at") == summary.get("started_at") and other.get("evaluation_run_id") == summary.get("evaluation_run_id"):
+            if same_run(other, summary):
+                continue
+            if other.get("run_attempt", 1) != 1:
+                continue
+            if not summary_metadata_complete(other):
                 continue
             otime = parse_timestamp(other.get("started_at"))
             if otime is None or not (lower <= otime < current_time):
@@ -1276,7 +1322,11 @@ def compute_alerts(summary: dict[str, Any], all_runs: list[dict[str, Any]], base
         group = config_key(summary, strict=True)
         previous: list[dict[str, Any]] = []
         for other in all_runs:
-            if other is summary:
+            if same_run(other, summary):
+                continue
+            if other.get("run_attempt", 1) != 1:
+                continue
+            if not summary_metadata_complete(other):
                 continue
             ot = parse_timestamp(other.get("started_at"))
             if ot is None or ot >= cur_t or other.get("event") != "schedule":
@@ -1413,7 +1463,11 @@ def latest_comparable(runs: list[dict[str, Any]], focus: dict[str, Any] | None) 
     group = config_key(target, strict=True)
     candidates = []
     for r in runs:
-        if r is target or r.get("evaluation_run_id") == target.get("evaluation_run_id") and r.get("started_at") == target.get("started_at"):
+        if same_run(r, target):
+            continue
+        if r.get("run_attempt", 1) != 1:
+            continue
+        if not summary_metadata_complete(r):
             continue
         if config_key(r, strict=True) != group:
             continue
@@ -1438,7 +1492,8 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
     alerts = compute_alerts(latest, runs, baseline)
     comparable = latest_comparable(runs, latest)
     ref_time = parse_timestamp(latest.get("started_at")) or parse_timestamp(runs[-1].get("started_at"))
-    windows = {days: window_stats(runs, days, ref_time) for days in (30, 90, 365)}
+    trend_runs = [r for r in runs if r.get("run_attempt", 1) == 1]
+    windows = {days: window_stats(trend_runs, days, ref_time) for days in (30, 90, 365)}
     changes = version_changes(runs)
     status_counts = dict(collections.Counter(str(r.get("scoring_status") or "unknown") for r in runs))
     failure_count = sum(1 for r in runs if r.get("scoring_status") in {"invalid", "not_run", "unknown"} or r.get("failure_reason"))
@@ -1497,7 +1552,7 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
         window_cards.append(f"""
         <div class="trend-card">
           <h3>Last {days} days</h3>
-          {svg_trend(runs, days=days, reference=ref_time)}
+          {svg_trend(trend_runs, days=days, reference=ref_time)}
           <div class="trend-meta">
             <div><span>runs</span><strong>{fint(st.get('runs'))}</strong></div>
             <div><span>valid scores</span><strong>{fint(st.get('valid_scores'))}</strong></div>
@@ -1531,15 +1586,26 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
 
     history_rows = []
     for r in reversed(runs):
+        attempt = r.get('run_attempt', 1)
+        attempt_text = f"attempt {attempt}" + (" (rerun)" if attempt != 1 else "")
         history_rows.append(
-            f"<tr><td>{esc(time_text(r.get('started_at')))}</td><td>{run_link(r)}</td><td>{actions_link(r)}</td><td>{esc(r.get('event'))}</td>"
+            f"<tr><td>{esc(time_text(r.get('started_at')))}</td><td>{run_link(r)}</td><td>{actions_link(r)}</td><td>{esc(r.get('event'))}</td><td>{esc(attempt_text)}</td>"
             f"<td>{esc(r.get('scoring_status'))}</td><td>{esc(yes_no(r.get('score_eligible')))}</td><td>{esc(yes_no(r.get('baseline_eligible')))}</td>"
             f"<td>{esc(fpct(r.get('pass_rate')))}</td><td>{fint(r.get('total_tokens'))}</td><td>{fint(r.get('turns'))}</td>"
             f"<td>{esc(fpct(r.get('error_ratio')))}</td><td>{fint(r.get('requests'))}</td>"
             f"<td><code>{esc(short(r.get('framework_sha')))}</code> / <code>{esc(short(r.get('artex_sha')))}</code></td>"
             f"<td><a href=\"{esc(r.get('report_path') or '')}index.html\">HTML</a> · <a href=\"{esc(r.get('report_path') or '')}detailed-report.json\">JSON</a></td></tr>"
         )
-    history_html = f"""<section class="card"><h2>Run history</h2><p class="muted">{fint(len(runs))} archived runs · baseline-eligible {fint(baseline_count)} · failure/invalid share {esc(f'{100*failure_count/len(runs):.1f}%')} · statuses: {esc(', '.join(f'{k}={v}' for k,v in sorted(status_counts.items())))}</p><div class="scroll"><table><thead><tr><th>Started</th><th>Run</th><th>Actions</th><th>Event</th><th>Scoring</th><th>Score eligible</th><th>Baseline eligible</th><th>Pass rate</th><th>Tokens</th><th>Turns</th><th>Noise</th><th>Requests</th><th>Framework / ARTEX</th><th>Links</th></tr></thead><tbody>{''.join(history_rows)}</tbody></table></div></section>"""
+    history_html = f"""<section class="card"><h2>Run history</h2><p class="muted">{fint(len(runs))} archived runs · baseline-eligible {fint(baseline_count)} · failure/invalid share {esc(f'{100*failure_count/len(runs):.1f}%')} · statuses: {esc(', '.join(f'{k}={v}' for k,v in sorted(status_counts.items())))}</p><div class="scroll"><table><thead><tr><th>Started</th><th>Run</th><th>Actions</th><th>Event</th><th>Attempt</th><th>Scoring</th><th>Score eligible</th><th>Baseline eligible</th><th>Pass rate</th><th>Tokens</th><th>Turns</th><th>Noise</th><th>Requests</th><th>Framework / ARTEX</th><th>Links</th></tr></thead><tbody>{''.join(history_rows)}</tbody></table></div></section>"""
+    reruns = [r for r in runs if r.get("run_attempt", 1) != 1]
+    if reruns:
+        rerun_rows = "".join(
+            f"<tr><td>{time_text(r.get('started_at'))}</td><td>{run_link(r)}</td><td>{esc(r.get('workflow_run_id'))}</td><td>{esc(r.get('run_attempt'))}</td><td>{esc(r.get('scoring_status'))}</td><td>{esc(yes_no(r.get('baseline_eligible')))}</td><td>{esc(fpct(r.get('pass_rate')))}</td><td>{fint(r.get('total_tokens'))}</td></tr>"
+            for r in reversed(reruns)
+        )
+        rerun_html = f"""<section class="card"><h2>Rerun attempts (excluded from default baseline and trends)</h2><div class="scroll"><table><thead><tr><th>Started</th><th>Run</th><th>Workflow run</th><th>Attempt</th><th>Scoring</th><th>Baseline eligible</th><th>Pass rate</th><th>Tokens</th></tr></thead><tbody>{rerun_rows}</tbody></table></div></section>"""
+    else:
+        rerun_html = """<section class="card"><h2>Rerun attempts</h2><p class="muted">No rerun attempts archived. Default baselines and trends count only attempt 1; all attempts remain in history.</p></section>"""
 
     html_text = f"""<!doctype html>
 <html lang="en">
@@ -1604,6 +1670,7 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
   {trends_html}
   {matrix_html}
   {changes_html}
+  {rerun_html}
   {history_html}
   <p class="muted">Sources: <a href="history.json">history.json</a> · per-run <code>detailed-report.json</code> and <code>index.html</code>. Raw artifacts/logs are not published; public links point only to validated Actions run URLs.</p>
 </main>
@@ -1684,7 +1751,8 @@ def build_site(reports_dir: pathlib.Path, out_site: pathlib.Path, summary_md: pa
             f"- Run: `{latest.get('evaluation_run_id')}` (workflow {latest.get('workflow_run_id')}, {latest.get('event')})",
             f"- Score: {latest.get('newly_solved')}/{latest.get('selected')} ({fpct(latest.get('pass_rate'))}), status `{latest.get('scoring_status')}`, baseline eligible `{yes_no(latest.get('baseline_eligible'))}`",
             f"- Tokens: {fint(latest.get('total_tokens'))}, turns: {fint(latest.get('turns'))}, requests: {fint(latest.get('requests'))}, noise: {fpct(latest.get('error_ratio'))}",
-            f"- Alerts: {', '.join(a.get('code','') for a in alerts) if alerts else 'none'}",
+            f"- Metadata complete: `{yes_no(summary_metadata_complete(latest))}`",
+            f"- Alerts: {', '.join((a.get('code','') + (' (escalated)' if a.get('escalated') else '')) for a in alerts) if alerts else 'none'}",
         ]
         with summary_md.open("a", encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n\n")

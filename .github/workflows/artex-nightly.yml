@@ -463,11 +463,44 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Select evaluation artifact
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          run_id = os.environ["GITHUB_RUN_ID"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          payload = json.loads(subprocess.check_output([
+              "gh", "api", f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100"
+          ], text=True))
+          candidates = []
+          prefix = f"artex-nightly-{run_id}-"
+          for art in payload.get("artifacts", []):
+              name = art.get("name")
+              if isinstance(name, str) and name.startswith(prefix) and not art.get("expired"):
+                  suffix = name[len(prefix):]
+                  if suffix.isdigit():
+                      candidates.append((int(suffix), name))
+          candidates.sort(reverse=True)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              if candidates:
+                  fh.write(f"name={candidates[0][1]}\n")
+                  fh.write(f"attempt={candidates[0][0]}\n")
+              else:
+                  fh.write("name=\nattempt=\n")
+          print(f"selected artifact: {candidates[0][1] if candidates else 'none'}")
+          PY
+
       - name: Download nightly artifact
-        continue-on-error: true
+        if: steps.select.outputs.name != ''
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: artex-nightly-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ steps.select.outputs.name }}
           path: archive-input
 
       - name: Archive to reports branch and build Pages site
@@ -481,10 +514,12 @@ jobs:
           WORKFLOW_CONCLUSION: ${{ needs.nightly.result }}
           EVALUATION_RUN_ID: ${{ needs.nightly.outputs.evaluation_run_id }}
           REPOSITORY: ${{ github.repository }}
+          EVALUATION_ARTIFACT_ATTEMPT: ${{ steps.select.outputs.attempt }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/reports-worktree"
           site="$RUNNER_TEMP/site"
+          eval_attempt="${EVALUATION_ARTIFACT_ATTEMPT:-$RUN_ATTEMPT}"
           mkdir -p "$work"
           git -C "$work" init -q -b reports
           git -C "$work" remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${REPOSITORY}.git"
@@ -501,7 +536,7 @@ jobs:
               --artifact-dir archive-input
               --reports-dir "$work"
               --workflow-run-id "$WORKFLOW_RUN_ID"
-              --run-attempt "$RUN_ATTEMPT"
+              --run-attempt "$eval_attempt"
               --event "$EVENT_NAME"
               --repository "$REPOSITORY"
             )
@@ -521,7 +556,7 @@ jobs:
             if git -C "$work" diff --cached --quiet; then
               break
             fi
-            git -C "$work" commit -q -m "Archive ARTEX nightly $WORKFLOW_RUN_ID-$RUN_ATTEMPT"
+            git -C "$work" commit -q -m "Archive ARTEX nightly $WORKFLOW_RUN_ID-$eval_attempt"
             if git -C "$work" push -q origin reports; then
               break
             fi
