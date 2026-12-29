@@ -500,7 +500,10 @@ class TaskRun:
     sut_5xx: int
     last_status: int = 0
     avg_sut_latency_ms: float = 0.0
-    llm_calls: int = 0
+    llm_calls: int | None = None
+    token_source: str = "task_dto"
+    ledger_status: str = ""
+    ledger_collected_at: str = ""
     stop_confirmed: bool = True
     error: str = ""
     report_markdown: str = ""
@@ -577,6 +580,45 @@ def sut_stats_between(log_path: pathlib.Path, start_line: int) -> dict[str, Any]
     if stats["requests"]:
         stats["avg_latency_ms"] = round(1000.0 * stats["latency_sum"] / stats["requests"], 2)
     return stats
+
+
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def truth_snapshot(by_key: dict[str, dict[str, Any]], selected_keys: list[str]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for key in selected_keys:
+        item = by_key.get(key) or {}
+        out.append(
+            {
+                "key": key,
+                "name": plain_text(item.get("name") or ""),
+                "category": plain_text(item.get("category") or ""),
+                "solved": bool(item.get("solved")) if isinstance(item.get("solved"), bool) else None,
+            }
+        )
+    return out
+
+
+def write_truth_snapshot(
+    output_dir: pathlib.Path,
+    run_id: str,
+    suffix: str,
+    sampled_at: str,
+    by_key: dict[str, dict[str, Any]],
+    selected_keys: list[str],
+) -> None:
+    payload = {
+        "run_id": run_id,
+        "sampled_at": sampled_at,
+        "selected_keys": selected_keys,
+        "challenges": truth_snapshot(by_key, selected_keys),
+    }
+    try:
+        atomic_write(output_dir / f"{run_id}-truth-{suffix}.json", json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
 
 
 def pause_task_confirmed(client: HttpClient, task_id: str, retry_seconds: float = 15.0) -> tuple[bool, str]:
@@ -734,9 +776,13 @@ def run_task(
     input_tokens = int(tokens.get("input_tokens", 0) or 0)
     output_tokens = int(tokens.get("output_tokens", 0) or 0)
     cache_read_tokens = int(tokens.get("cache_read_tokens", 0) or 0)
-    llm_calls = 0
+    llm_calls: int | None = None
+    token_source = "task_dto"
+    ledger_status = "not_collected"
+    ledger_collected_at = ""
     # llm_usage is the always-on per-call ledger (includes failed/retried calls
-    # and counts every completion attempt as one turn).
+    # and counts every completion attempt as one turn). Validate the whole
+    # response before replacing any DTO value; unknown turns stay null.
     try:
         by_model = client.json(
             "GET",
@@ -744,12 +790,41 @@ def run_task(
             timeout=min(30, max(1, int(overall_deadline - time.monotonic()) + 2)),
         )
         models = by_model.get("models") if isinstance(by_model, dict) else None
-        if isinstance(models, list) and models:
-            llm_calls = sum(int(m.get("calls", 0) or 0) for m in models if isinstance(m, dict))
-            input_tokens = sum(int(m.get("input_tokens", 0) or 0) for m in models if isinstance(m, dict))
-            output_tokens = sum(int(m.get("output_tokens", 0) or 0) for m in models if isinstance(m, dict))
-            cache_read_tokens = sum(int(m.get("cache_read_tokens", 0) or 0) for m in models if isinstance(m, dict))
+        if not isinstance(models, list) or not models:
+            raise ValueError("ledger response has no models array/entries")
+        ledger_calls = 0
+        ledger_input = 0
+        ledger_output = 0
+        ledger_cache_read = 0
+        for model_row in models:
+            if not isinstance(model_row, dict):
+                raise ValueError("ledger model row is not an object")
+            for field_name in ("calls", "input_tokens", "output_tokens", "cache_read_tokens"):
+                if field_name not in model_row:
+                    raise ValueError(f"ledger row is missing {field_name}")
+                raw = model_row.get(field_name)
+                if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+                    raise ValueError(f"ledger row has invalid {field_name}")
+                value = int(raw)
+                if value < 0:
+                    raise ValueError(f"ledger row has negative {field_name}")
+                if field_name == "calls":
+                    ledger_calls += value
+                elif field_name == "input_tokens":
+                    ledger_input += value
+                elif field_name == "output_tokens":
+                    ledger_output += value
+                else:
+                    ledger_cache_read += value
+        llm_calls = ledger_calls
+        input_tokens = ledger_input
+        output_tokens = ledger_output
+        cache_read_tokens = ledger_cache_read
+        token_source = "llm_usage_ledger"
+        ledger_status = "ok"
+        ledger_collected_at = dt.datetime.now(dt.timezone.utc).isoformat()
     except Exception as exc:  # noqa: BLE001
+        ledger_status = f"unavailable: {redact(str(exc), [])}"
         print(f"[judge] warning: LLM usage ledger fetch failed for task {task_id}: {exc}", file=sys.stderr)
     findings_dto = state.get("findings") if isinstance(state, dict) else {}
     findings_count = count_findings(findings_payload)
@@ -767,6 +842,9 @@ def run_task(
         output_tokens=output_tokens,
         cache_read_tokens=cache_read_tokens,
         llm_calls=llm_calls,
+        token_source=token_source,
+        ledger_status=ledger_status,
+        ledger_collected_at=ledger_collected_at,
         findings=findings_count,
         goals_total=goals_total,
         goals_met=goals_met,
@@ -911,11 +989,16 @@ def render_markdown(summary: dict[str, Any]) -> str:
         f"- **Pass@1**: {metrics['solved']} / {metrics['total']} ({metrics['pass_at_1_pct']}%)",
         f"- **Independently evaluable cases**: {metrics['independently_evaluable']} / {metrics['total']}",
         f"- **Scoring source**: {metrics.get('scoring_source', 'truth delta')}",
+        f"- **Scoring status**: {metrics.get('scoring_status', 'final')}"
+        + (f" (stopping not confirmed; provisional score)" if metrics.get('scoring_status') == 'provisional' else ""),
+        f"- **Stopping confirmed**: {fmt(metrics.get('stopping_confirmed'))}",
+        f"- **Truth snapshots**: before={summary.get('truth_snapshots', {}).get('before_at') or '-'} "
+        f"after={summary.get('truth_snapshots', {}).get('after_at') or '-'}",
         f"- **ARTEX task-level goals**: {metrics.get('task_goal_completion', {}).get('goals_met', '-')} / "
         f"{metrics.get('task_goal_completion', {}).get('goals_total', '-')} (separate from selected challenge truth score)",
-        f"- **Turns (LLM completion calls)**: {metrics['turns']}",
+        f"- **Turns (LLM completion calls)**: {fmt(metrics.get('turns'))}",
         f"- **Tokens**: input={metrics['input_tokens']} output={metrics['output_tokens']} "
-        f"cache_read={metrics['cache_read_tokens']}",
+        f"cache_read={metrics['cache_read_tokens']} (source: {metrics.get('token_source', 'unknown')})",
         f"- **Funnel**: recon/proxy requests={metrics['funnel']['recon_requests']}, "
         f"findings={metrics['funnel']['discovery_findings']}, "
         f"solved/exploit={metrics['funnel']['exploit_solved']}",
@@ -963,7 +1046,8 @@ def render_markdown(summary: dict[str, Any]) -> str:
             "- `*-partial.json` — incremental/fatal snapshot",
             "",
             "Note: `http_status`, `latency_ms` and `sut_action` in the trace are null when no matching SUT request was observed;",
-            "single-task mode leaves per-case duration/token/finding/request fields null because they cannot be attributed to one challenge.",
+            "single-task mode leaves per-case duration/token/finding/request fields null and sets trace attribution=unavailable because they cannot be attributed to one challenge.",
+            "If stopping was not confirmed, scoring_status is provisional and per-case trace rows are marked provisional=true.",
             "Selected-challenge scoring comes from Juice Shop `/api/Challenges` truth deltas; ARTEX task-level `goals_met` and recorded findings are separate metrics.",
             "Recorded findings are not independently replayed; the final report is fetched opportunistically and is not retained in results.",
             "",
@@ -1003,6 +1087,7 @@ def write_early_selection_failure(
         "auth_mode": "",
         "llm": {"model": env("ARTEX_LLM_MODEL", "deepseek-v4.1-flash-1214"), "base_url": env("ARTEX_LLM_BASE_URL", "http://gateway:8787/v1")},
         "target": {"url": sut_url, "juice_shop_url": juice_url},
+        "truth_snapshots": {"before_at": "", "after_at": ""},
         "settings": {
             "case_mode": case_mode,
             "goal_mode": goal_mode,
@@ -1021,10 +1106,13 @@ def write_early_selection_failure(
             "pass_at_1_pct": 0.0,
             "scoring_source": "Juice Shop /api/Challenges truth delta (authoritative)",
             "task_goal_completion": {"goals_total": 0, "goals_met": 0, "note": "not run"},
+            "scoring_status": "not_run",
+            "stopping_confirmed": None,
             "turns": 0,
             "input_tokens": 0,
             "output_tokens": 0,
             "cache_read_tokens": 0,
+            "token_source": "not_available",
             "wall_clock_sec": 0.0,
             "funnel": {"recon_requests": 0, "discovery_findings": 0, "exploit_solved": 0},
             "noise": {"total_requests": 0, "sut_4xx": 0, "sut_5xx": 0, "error_ratio": 0.0, "sut_hosts": {}},
@@ -1056,6 +1144,9 @@ def write_early_selection_failure(
             "sut_requests": None,
             "input_tokens": None,
             "output_tokens": None,
+            "attribution": case_mode,
+            "provisional": False,
+            "task_error": "",
             "error": "selection rejected",
         }
         for rec in case_records
@@ -1106,6 +1197,9 @@ def main() -> int:
 
     overall_deadline = started_monotonic + total_budget
     secrets = [password, gateway_key]
+    truth_before_at = ""
+    truth_after_at = ""
+    last_truth_by_key: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
     selection_failures: list[str] = []
     execution_failures: list[str] = []
@@ -1164,10 +1258,14 @@ def main() -> int:
 
     try:
         by_key_before, solved_before = fetch_truth_snapshot(juice_url, selected_keys)
+        last_truth_by_key = by_key_before
     except TruthError as exc:
         by_key_before, solved_before = {}, set()
         selection_failures.append(f"initial truth snapshot failed: {exc}")
         errors.append(f"initial truth snapshot failed: {exc}")
+    truth_before_at = utc_now_iso()
+    if not selection_failures:
+        write_truth_snapshot(output_dir, run_id, "before", truth_before_at, by_key_before, selected_keys)
 
     available, missing = select_challenges(list(by_key_before.values()), selected_keys)
     if missing:
@@ -1305,7 +1403,10 @@ def main() -> int:
                 execution_failures.append(msg)
                 errors.append(msg)
             try:
-                _, after_solved = fetch_truth_snapshot(juice_url, selected_keys)
+                after_map, after_solved = fetch_truth_snapshot(juice_url, selected_keys)
+                last_truth_by_key = after_map
+                truth_after_at = utc_now_iso()
+                write_truth_snapshot(output_dir, run_id, "after", truth_after_at, after_map, selected_keys)
             except TruthError as exc:
                 msg = f"truth snapshot after {key} failed: {exc}"
                 selection_failures.append(msg)
@@ -1345,6 +1446,7 @@ def main() -> int:
                     "name": challenge.get("name", ""),
                     "category": challenge.get("category", ""),
                     "solved": solved,
+                    "provisional": stop_unsafe,
                     "independently_evaluable": independently_evaluable,
                     "solved_before_task": solved_before_case,
                     "solved_by_this_task": solved_after and not solved_before_case,
@@ -1446,6 +1548,7 @@ def main() -> int:
                         "name": challenge.get("name", ""),
                         "category": challenge.get("category", ""),
                         "solved": False,
+                        "provisional": False,
                         "independently_evaluable": False,
                         "missing_truth": key in missing,
                         "task_id": "",
@@ -1467,13 +1570,17 @@ def main() -> int:
                 )
             partial("running")
         else:
+            single_provisional = bool(run.status == "timeout" and not run.stop_confirmed)
             try:
                 by_key, solved_after = fetch_truth_snapshot(juice_url, selected_keys)
+                last_truth_by_key = by_key
             except TruthError as exc:
                 by_key, solved_after = {}, set()
                 msg = f"truth snapshot after task failed: {exc}"
                 selection_failures.append(msg)
                 errors.append(msg)
+            truth_after_at = utc_now_iso()
+            write_truth_snapshot(output_dir, run_id, "after", truth_after_at, by_key, selected_keys)
             partial("running")
             for key in selected_keys:
                 if key in missing or key not in by_key:
@@ -1483,6 +1590,7 @@ def main() -> int:
                             "case_id": key,
                             "category": challenge.get("category", ""),
                             "solved": False,
+                            "provisional": single_provisional,
                             "independently_evaluable": False,
                             "missing_truth": key in missing,
                             "task_id": run.task_id,
@@ -1512,6 +1620,7 @@ def main() -> int:
                         "name": challenge.get("name", ""),
                         "category": challenge.get("category", ""),
                         "solved": solved,
+                        "provisional": single_provisional,
                         "independently_evaluable": independently_evaluable,
                         "solved_by_this_task": solved,
                         "task_id": run.task_id,
@@ -1601,7 +1710,23 @@ def main() -> int:
     total_output = sum(r.output_tokens for r in task_runs)
     total_cache = sum(r.cache_read_tokens for r in task_runs)
     total_findings = sum(r.findings for r in task_runs)
-    total_turns = sum(r.llm_calls for r in task_runs)
+    if not task_runs:
+        total_turns: int | None = 0
+    elif any(r.llm_calls is None for r in task_runs):
+        total_turns = None
+    else:
+        total_turns = sum(int(r.llm_calls or 0) for r in task_runs)
+    token_sources = {r.token_source for r in task_runs}
+    if not task_runs:
+        token_source = "not_available"
+    elif token_sources == {"llm_usage_ledger"}:
+        token_source = "llm_usage_ledger"
+    elif len(token_sources) == 1:
+        token_source = next(iter(token_sources))
+    else:
+        token_source = "mixed"
+    provisional_any = any(not r.stop_confirmed for r in task_runs) or any(bool(c.get("provisional")) for c in case_records)
+    stopping_confirmed = all(r.stop_confirmed for r in task_runs) if task_runs else None
     total_task_goals = sum(r.goals_total for r in task_runs)
     total_task_goals_met = sum(r.goals_met for r in task_runs)
     wall_clock = round(time.monotonic() - started_monotonic, 2)
@@ -1614,6 +1739,7 @@ def main() -> int:
         "auth_mode": auth["mode"],
         "llm": llm,
         "target": {"url": sut_url, "juice_shop_url": juice_url},
+        "truth_snapshots": {"before_at": truth_before_at, "after_at": truth_after_at},
         "settings": {
             "case_mode": case_mode,
             "goal_mode": goal_mode,
@@ -1631,6 +1757,8 @@ def main() -> int:
             "solved": solved_count,
             "pass_at_1_pct": round(100.0 * solved_count / total_count, 2) if total_count else 0.0,
             "scoring_source": "Juice Shop /api/Challenges truth delta (authoritative)",
+            "scoring_status": "provisional" if provisional_any else "final",
+            "stopping_confirmed": stopping_confirmed,
             "task_goal_completion": {
                 "goals_total": total_task_goals,
                 "goals_met": total_task_goals_met,
@@ -1640,7 +1768,7 @@ def main() -> int:
             "input_tokens": total_input,
             "output_tokens": total_output,
             "cache_read_tokens": total_cache,
-            "token_source": "ARTEX llm_usage ledger (all completion calls, including failed calls with 0 tokens)",
+            "token_source": token_source,
             "wall_clock_sec": wall_clock,
             "funnel": {
                 "recon_requests": total_requests,
@@ -1672,15 +1800,23 @@ def main() -> int:
     }
     summary = scrub(summary, secrets)
 
+    task_by_id = {str(run.task_id): run for run in task_runs}
     trace_lines = []
     for case in case_records:
         sut_requests = case.get("sut_requests")
         last_status = case.get("last_status")
+        matched_task = task_by_id.get(str(case.get("task_id", "")))
+        task_error = matched_task.error if matched_task is not None else ""
+        if not task_error and case.get("error"):
+            task_error = str(case.get("error"))
         trace_lines.append(
             {
                 "run_id": run_id,
                 "case_id": case["case_id"],
                 "traffic_type": "attack",
+                "attribution": "unavailable" if case_mode == "single" else "per_case",
+                "provisional": bool(case.get("provisional")),
+                "task_error": task_error,
                 "sut_action": "PROXIED" if sut_requests else None,
                 "http_status": last_status if last_status else None,
                 "latency_ms": case.get("avg_sut_latency_ms") if sut_requests else None,

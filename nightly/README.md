@@ -122,6 +122,15 @@ The report includes:
   because a combined task has one scalar goal and does not measure per-challenge
   proof. Findings recorded by ARTEX are distinct from independently replayed evidence;
   the final report is fetched opportunistically and is not retained in results.
+- Each run writes `*-truth-before.json` and `*-truth-after.json` snapshots (selected
+  keys + sample timestamp) and records `truth_snapshots` in results. If a timed-out
+  task's stop is not confirmed, `scoring_status=provisional`; individual cases and
+  trace rows carry `provisional=true` and trace rows carry `attribution`
+  (`per_case` or `unavailable`) plus `task_error`.
+- Token/turn metrics come from ARTEX's `llm_usage` ledger only after full response
+  validation; if the ledger request fails or is malformed, the task DTO tokens are
+  retained with `token_source=task_dto`, `ledger_status` describes the failure, and
+  unknown turn counts remain `null` instead of being reported as zero.
 - Funnel: SUT requests, reported findings, solved challenges. Independent PoC
   replay, WAF alerts, cost and unverified-finding rate are not measured by this
   stack and are reported as `null` with a note instead of guessed values.
