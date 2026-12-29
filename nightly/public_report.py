@@ -20,6 +20,7 @@ import argparse
 import collections
 import datetime as dt
 from decimal import Decimal
+from fractions import Fraction
 import hashlib
 import html
 import json
@@ -119,6 +120,8 @@ EXCLUSION_REASONS = {
     "task_not_done", "not_run", "unsupported_suite",
 } | FAILURE_REASONS
 TASK_STATUSES = {"done", "timeout", "error", "target_down", "paused", "cancelled", "not_run", "unknown"}
+CASE_STATES = {"solved", "unsolved", "unknown", "not_run", "pre_solved", "incidental"}
+CERTIFIED_TRAFFIC_STATUSES = {"ok", "metrics_fallback"}
 
 PUBLIC_LIMITATIONS = [
     {"topic": "Scoring authority", "status": "defined", "note": "Challenge scoring uses Juice Shop /api/Challenges truth delta; ARTEX task goals and findings are separate."},
@@ -304,10 +307,15 @@ def determine_case_states(report_primary: dict[str, Any], raw_results: dict[str,
         selected.append(key)
         raw_case = raw_by_key.get(key) or {}
         raw_status = raw_case.get("task_status") if isinstance(raw_case.get("task_status"), str) else None
+        public_state = c.get("public_state")
         solved = c.get("solved_in_run")
         if raw_status == "not_run":
             states[key] = "not_run"
             not_run += 1
+        elif isinstance(public_state, str) and public_state in CASE_STATES:
+            states[key] = public_state
+            if public_state == "not_run":
+                not_run += 1
         elif solved is True:
             states[key] = "solved"
         elif solved is False:
@@ -456,7 +464,7 @@ def base_summary(**kwargs: Any) -> dict[str, Any]:
                     task_counts[k] = iv
     raw_states = kwargs.get("case_states") if isinstance(kwargs.get("case_states"), dict) else {}
     clean_states = {
-        k: (raw_states.get(k) if raw_states.get(k) in {"solved", "unsolved", "unknown", "not_run"} else "unknown")
+        k: (raw_states.get(k) if raw_states.get(k) in CASE_STATES else "unknown")
         for k in selected_keys
     }
     solved_from_states = [k for k in selected_keys if clean_states.get(k) == "solved"]
@@ -467,6 +475,10 @@ def base_summary(**kwargs: Any) -> dict[str, Any]:
         or (status == "provisional" and truth_status in {"ok", "ok_with_monitor_errors", "stale_fallback"})
     )
     claim_allowed = claim_allowed and target_reset is not True and selected > 0
+    if claim_allowed and not task_counts:
+        claim_allowed = False
+    if claim_allowed and any(k not in {"done", "timeout"} for k in task_counts):
+        claim_allowed = False
     if claim_allowed and any(clean_states.get(k) in {"unknown", "not_run"} for k in selected_keys):
         claim_allowed = False
     if claim_allowed and (supplied_new is None or supplied_new != len(solved_from_states)):
@@ -544,7 +556,7 @@ def base_summary(**kwargs: Any) -> dict[str, Any]:
         "traffic_status": safe_enum(kwargs.get("traffic_status"), {"ok", "partial", "empty", "metrics_fallback", "unavailable"}, "unavailable"),
         "traffic_discarded_records": norm_int(kwargs.get("traffic_discarded_records"), 0),
         "truth_monitor_error_count": norm_int(kwargs.get("truth_monitor_error_count"), 0),
-        "incidental_solved_count": norm_int(kwargs.get("incidental_solved_count"), 0),
+        "incidental_solved_count": norm_int(kwargs.get("incidental_solved_count"), 0) if kwargs.get("incidental_solved_count") is not None else None,
         "report_generated": bool(kwargs.get("report_generated")),
         "failure_reason": kwargs.get("failure_reason") if kwargs.get("failure_reason") in FAILURE_REASONS else None,
     }
@@ -732,11 +744,11 @@ def project_summary_from_report(
     traffic_available = bool(traffic.get("available"))
     latency = traffic.get("latency_ms") if isinstance(traffic.get("latency_ms"), dict) else {}
     raw_parse = traffic.get("sut_parse_stats") if isinstance(traffic.get("sut_parse_stats"), dict) else {}
-    traffic_discarded = (norm_int(raw_parse.get("discarded"), 0) or 0) + (norm_int(raw_parse.get("metrics_malformed_lines"), 0) or 0)
+    traffic_discarded = norm_int(raw_parse.get("discarded"), 0)
     monitor_errors_raw = validity.get("truth_monitor_errors")
     monitor_error_count = len(monitor_errors_raw) if isinstance(monitor_errors_raw, list) else None
     incidental_raw = score.get("incidental_solved")
-    incidental_count = len(incidental_raw) if isinstance(incidental_raw, list) else 0
+    incidental_count = len(incidental_raw) if isinstance(incidental_raw, list) else None
 
     return base_summary(
         workflow_run_id=workflow_run_id,
@@ -787,7 +799,7 @@ def project_summary_from_report(
         requests=traffic.get("requests"),
         http_4xx=traffic_counts.get("4xx"),
         http_5xx=traffic_counts.get("5xx"),
-        error_ratio=traffic.get("error_ratio") if traffic_available else None,
+        error_ratio=traffic.get("error_ratio") if traffic_available and traffic_status in CERTIFIED_TRAFFIC_STATUSES else None,
         latency_p95_ms=latency.get("p95") if traffic_available else None,
         traffic_available=traffic_available,
         traffic_source=safe_enum(traffic_source, {"filtered_sut_access", "empty_sut_file", "metrics_noise_fallback", "unavailable"}, "unavailable"),
@@ -1069,7 +1081,7 @@ def badge(text: Any, cls: str = "") -> str:
 
 
 def state_badge(state: str) -> str:
-    cls = {"solved": "ok", "unsolved": "miss", "not_run": "warn", "unknown": "warn"}.get(state, "warn")
+    cls = {"solved": "ok", "unsolved": "miss", "pre_solved": "warn", "incidental": "warn", "not_run": "warn", "unknown": "warn"}.get(state, "warn")
     return badge(state, cls)
 
 
@@ -1238,6 +1250,76 @@ def validate_summary(obj: Any) -> dict[str, Any]:
         raise ValueError(f"summary has unexpected keys: {sorted(unknown)[:5]}")
     if obj.get("schema_version") != SUMMARY_SCHEMA_VERSION or obj.get("kind") != "artex-nightly-public-summary":
         raise ValueError("unsupported summary schema")
+    # Raw pre-normalization invariants: never shrink/duplicate a suite or certify contradictions.
+    raw_keys = obj.get("selected_keys")
+    if not isinstance(raw_keys, list) or any(not isinstance(k, str) or k not in CHALLENGES for k in raw_keys):
+        raise ValueError("selected_keys contains unknown/non-string entries")
+    if len(raw_keys) != len(set(raw_keys)):
+        raise ValueError("selected_keys contains duplicates")
+    raw_states = obj.get("case_states")
+    if not isinstance(raw_states, dict) or set(raw_states) != set(raw_keys):
+        raise ValueError("case_states must exactly cover selected_keys")
+    if any(v not in CASE_STATES for v in raw_states.values()):
+        raise ValueError("case_states has invalid state")
+    declared_selected = norm_int(obj.get("selected"), 0, 10000)
+    if declared_selected != len(raw_keys):
+        raise ValueError("declared selected does not match selected_keys")
+    available_raw = norm_int(obj.get("available"), 0, 10000)
+    evaluable_raw = norm_int(obj.get("evaluable"), 0, 10000)
+    not_run_raw = norm_int(obj.get("not_run_count"), 0, 10000)
+    if available_raw is None or evaluable_raw is None or not_run_raw is None:
+        raise ValueError("invalid count field")
+    if available_raw > declared_selected or evaluable_raw > declared_selected:
+        raise ValueError("available/evaluable exceeds selected")
+    if not_run_raw != sum(1 for v in raw_states.values() if v == "not_run"):
+        raise ValueError("not_run_count does not match case_states")
+    solved_state_count = sum(1 for v in raw_states.values() if v == "solved")
+    newly_raw = obj.get("newly_solved")
+    newly_int = norm_int(newly_raw, 0, declared_selected) if newly_raw is not None else None
+    if newly_raw is not None and newly_int is None:
+        raise ValueError("invalid newly_solved")
+    if newly_int is not None:
+        if newly_int != solved_state_count:
+            raise ValueError("newly_solved does not match solved case states")
+        if newly_int > available_raw or newly_int > evaluable_raw:
+            raise ValueError("newly_solved exceeds available/evaluable")
+    if obj.get("pass_rate") is not None:
+        if newly_int is None or declared_selected <= 0:
+            raise ValueError("pass_rate without valid score")
+        if abs(float(obj.get("pass_rate")) - round(newly_int / declared_selected, 6)) > 1e-6:
+            raise ValueError("pass_rate does not match newly_solved/selected")
+    status_raw = obj.get("scoring_status")
+    if status_raw not in SCORING_STATUSES:
+        raise ValueError("invalid scoring_status")
+    if obj.get("truth_snapshot_status") not in TRUTH_STATUSES:
+        raise ValueError("invalid truth_snapshot_status")
+    if obj.get("report_generated") is False:
+        if obj.get("failure_reason") is None:
+            raise ValueError("failed report requires failure_reason")
+        if status_raw in {"final", "provisional"} or newly_int is not None or obj.get("pass_rate") is not None:
+            raise ValueError("failed report cannot carry a score claim")
+    if status_raw == "final" and obj.get("report_generated") is False:
+        raise ValueError("final score requires report_generated")
+    task_counts_raw = obj.get("task_status_counts")
+    if not isinstance(task_counts_raw, dict):
+        raise ValueError("invalid task_status_counts")
+    clean_counts = {}
+    for k, v in task_counts_raw.items():
+        if not isinstance(k, str) or k not in TASK_STATUSES:
+            raise ValueError("invalid task status")
+        iv = norm_int(v, 1, 100000)
+        if iv is None:
+            raise ValueError("invalid task status count")
+        clean_counts[k] = iv
+    if newly_int is not None and (status_raw in {"final", "provisional"}):
+        if not clean_counts:
+            raise ValueError("score claim requires task outcomes")
+        if any(k not in {"done", "timeout"} for k in clean_counts):
+            raise ValueError("score claim has non-final task outcome")
+        if available_raw != declared_selected:
+            raise ValueError("score claim requires full available coverage")
+        if not_run_raw != 0 or any(v in {"unknown", "not_run"} for v in raw_states.values()):
+            raise ValueError("score claim requires complete case evaluation")
     clean = base_summary(
         workflow_run_id=obj.get("workflow_run_id"),
         run_attempt=obj.get("run_attempt"),
@@ -1353,29 +1435,48 @@ def same_run(a: dict[str, Any], b: dict[str, Any]) -> bool:
     )
 
 
-def exact_error_ratio(summary: dict[str, Any]) -> float | None:
-    if not summary.get("traffic_available"):
+def exact_error_fraction(summary: dict[str, Any]) -> Fraction | None:
+    if not summary.get("traffic_available") or summary.get("traffic_status") not in CERTIFIED_TRAFFIC_STATUSES:
         return None
     requests = summary.get("requests")
     if not isinstance(requests, int) or requests <= 0:
         return None
     s4 = summary.get("http_4xx")
     s5 = summary.get("http_5xx")
-    if isinstance(s4, int) and isinstance(s5, int):
-        return (s4 + s5) / requests
-    ratio = summary.get("error_ratio")
-    return float(ratio) if isinstance(ratio, (int, float)) and 0 <= ratio <= 1 else None
+    if not isinstance(s4, int) or not isinstance(s5, int):
+        return None
+    return Fraction(s4 + s5, requests)
 
 
-def exact_5xx_ratio(summary: dict[str, Any]) -> float | None:
-    if not summary.get("traffic_available"):
+def exact_5xx_fraction(summary: dict[str, Any]) -> Fraction | None:
+    if not summary.get("traffic_available") or summary.get("traffic_status") not in CERTIFIED_TRAFFIC_STATUSES:
         return None
     requests = summary.get("requests")
     five = summary.get("http_5xx")
     if not isinstance(requests, int) or requests <= 0 or not isinstance(five, int):
         return None
-    return five / requests
+    return Fraction(five, requests)
 
+
+def exact_error_ratio(summary: dict[str, Any]) -> float | None:
+    val = exact_error_fraction(summary)
+    return float(val) if val is not None else None
+
+
+def exact_5xx_ratio(summary: dict[str, Any]) -> float | None:
+    val = exact_5xx_fraction(summary)
+    return float(val) if val is not None else None
+
+
+def median_fraction(values: list[Fraction]) -> Fraction | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2
 
 def baseline_for(summary: dict[str, Any], all_runs: list[dict[str, Any]]) -> dict[str, Any]:
     current_time = parse_timestamp(summary.get("started_at"))
@@ -1387,6 +1488,7 @@ def baseline_for(summary: dict[str, Any], all_runs: list[dict[str, Any]]) -> dic
             "window_days": 28, "max_samples": 14, "reason": "metadata_incomplete",
             "counts": {"pass_rate": 0, "total_tokens": 0, "turns": 0, "error_ratio": 0, "http_5xx_ratio": 0},
             "metric_available": {"pass_rate": False, "total_tokens": False, "turns": False, "error_ratio": False, "http_5xx_ratio": False},
+            "exact_medians": {"pass_rate": None, "total_tokens": None, "turns": None, "error_ratio": None, "http_5xx_ratio": None},
             "medians": {"pass_rate": None, "total_tokens": None, "turns": None, "error_ratio": None, "requests": None, "http_5xx": None, "http_5xx_ratio": None},
             "ranges": {},
             "baseline_run_ids": [],
@@ -1411,26 +1513,32 @@ def baseline_for(summary: dict[str, Any], all_runs: list[dict[str, Any]]) -> dic
         candidates.sort(key=sort_time, reverse=True)
         candidates = candidates[:14]
     samples = len(candidates)
-    pass_vals = [r["pass_rate"] for r in candidates if r.get("scoring_status") == "final" and isinstance(r.get("pass_rate"), (int, float))]
+    pass_vals = [
+        Fraction(r["newly_solved"], r["selected"]) for r in candidates
+        if r.get("scoring_status") == "final"
+        and isinstance(r.get("newly_solved"), int) and isinstance(r.get("selected"), int) and r["selected"] > 0
+    ]
     token_ledger_ok = summary.get("token_source") == "llm_usage_ledger" and summary.get("ledger_status") == "ok"
     token_vals = [
-        r["total_tokens"] for r in candidates
+        Fraction(int(r["total_tokens"]), 1) for r in candidates
         if token_ledger_ok and r.get("token_source") == "llm_usage_ledger" and r.get("ledger_status") == "ok"
         and isinstance(r.get("total_tokens"), (int, float))
     ]
     turn_vals = [
-        r["turns"] for r in candidates
+        Fraction(int(r["turns"]), 1) for r in candidates
         if token_ledger_ok and r.get("token_source") == "llm_usage_ledger" and r.get("ledger_status") == "ok"
         and isinstance(r.get("turns"), (int, float))
     ]
     error_vals = [
-        exact_error_ratio(r) for r in candidates
-        if r.get("traffic_available") and isinstance(r.get("requests"), int) and r["requests"] >= 100
+        exact_error_fraction(r) for r in candidates
+        if r.get("traffic_available") and r.get("traffic_status") in CERTIFIED_TRAFFIC_STATUSES
+        and isinstance(r.get("requests"), int) and r["requests"] >= 100
     ]
     error_vals = [v for v in error_vals if v is not None]
     five_vals = [
-        exact_5xx_ratio(r) for r in candidates
-        if r.get("traffic_available") and isinstance(r.get("requests"), int) and r["requests"] >= 100
+        exact_5xx_fraction(r) for r in candidates
+        if r.get("traffic_available") and r.get("traffic_status") in CERTIFIED_TRAFFIC_STATUSES
+        and isinstance(r.get("requests"), int) and r["requests"] >= 100
     ]
     five_vals = [v for v in five_vals if v is not None]
     collections_map = {
@@ -1441,7 +1549,8 @@ def baseline_for(summary: dict[str, Any], all_runs: list[dict[str, Any]]) -> dic
         "http_5xx_ratio": five_vals,
     }
     counts = {name: len(vals) for name, vals in collections_map.items()}
-    medians = {name: median_or_none(vals) for name, vals in collections_map.items()}
+    exact_medians = {name: median_fraction(vals) for name, vals in collections_map.items()}
+    medians = {name: (float(v) if v is not None else None) for name, v in exact_medians.items()}
     ranges = {
         name: {"min": float(min(vals)), "max": float(max(vals)), "n": len(vals)}
         for name, vals in collections_map.items() if vals
@@ -1457,6 +1566,7 @@ def baseline_for(summary: dict[str, Any], all_runs: list[dict[str, Any]]) -> dic
         "reason": "ok" if counts["pass_rate"] >= 7 else ("insufficient_samples" if samples > 0 else "no_samples"),
         "counts": counts,
         "metric_available": metric_available,
+        "exact_medians": exact_medians,
         "medians": {
             **medians,
             "requests": median_or_none([r.get("requests") for r in candidates if isinstance(r.get("requests"), int)]),
@@ -1498,6 +1608,7 @@ def compute_alerts(summary: dict[str, Any], all_runs: list[dict[str, Any]], base
         )
     if perf_enabled and baseline.get("available"):
         med = baseline.get("medians") or {}
+        exact_med = baseline.get("exact_medians") or {}
         counts = baseline.get("counts") or {}
         metric_ok = baseline.get("metric_available") or {}
         pass_rate = summary.get("pass_rate")
@@ -1505,10 +1616,13 @@ def compute_alerts(summary: dict[str, Any], all_runs: list[dict[str, Any]], base
             metric_ok.get("pass_rate")
             and (counts.get("pass_rate", 0) >= 7)
             and isinstance(pass_rate, (int, float))
-            and med.get("pass_rate") is not None
-            and (dec(med["pass_rate"]) - dec(pass_rate)) * 100 >= Decimal("10")
+            and exact_med.get("pass_rate") is not None
+            and isinstance(summary.get("newly_solved"), int)
+            and isinstance(summary.get("selected"), int) and summary["selected"] > 0
         ):
-            add("pass_rate_drop", "alert", "Pass rate is at least 10 percentage points below the same-config baseline median (exploratory heuristic).", {"latest": pass_rate, "baseline_median": med["pass_rate"], "n": counts.get("pass_rate")})
+            latest_pass = Fraction(summary["newly_solved"], summary["selected"])
+            if (exact_med["pass_rate"] - latest_pass) * 100 >= 10:
+                add("pass_rate_drop", "alert", "Pass rate is at least 10 percentage points below the same-config baseline median (exploratory heuristic).", {"latest": pass_rate, "baseline_median": med["pass_rate"], "n": counts.get("pass_rate")})
         token_ledger_ok = summary.get("token_source") == "llm_usage_ledger" and summary.get("ledger_status") == "ok"
         if token_ledger_ok:
             tokens = summary.get("total_tokens")
@@ -1516,9 +1630,9 @@ def compute_alerts(summary: dict[str, Any], all_runs: list[dict[str, Any]], base
                 metric_ok.get("total_tokens")
                 and counts.get("total_tokens", 0) >= 7
                 and isinstance(tokens, (int, float))
-                and isinstance(med.get("total_tokens"), (int, float))
-                and med["total_tokens"] > 0
-                and dec(tokens) >= Decimal("1.25") * dec(med["total_tokens"])
+                and isinstance(exact_med.get("total_tokens"), Fraction)
+                and exact_med["total_tokens"] > 0
+                and Fraction(int(tokens), 1) >= Fraction(5, 4) * exact_med["total_tokens"]
             ):
                 add("tokens_up", "alert", "Token consumption is at least 25% above the same-config baseline median (exploratory heuristic); also check solved count and tokens/solved.", {"latest": tokens, "baseline_median": med["total_tokens"], "n": counts.get("total_tokens"), "tokens_per_solved": summary.get("tokens_per_solved")})
             turns = summary.get("turns")
@@ -1526,40 +1640,41 @@ def compute_alerts(summary: dict[str, Any], all_runs: list[dict[str, Any]], base
                 metric_ok.get("turns")
                 and counts.get("turns", 0) >= 7
                 and isinstance(turns, (int, float))
-                and isinstance(med.get("turns"), (int, float))
-                and med["turns"] > 0
-                and dec(turns) >= Decimal("1.25") * dec(med["turns"])
+                and isinstance(exact_med.get("turns"), Fraction)
+                and exact_med["turns"] > 0
+                and Fraction(int(turns), 1) >= Fraction(5, 4) * exact_med["turns"]
             ):
                 add("turns_up", "alert", "LLM turns are at least 25% above the same-config baseline median (exploratory heuristic); also check solved count and calls/solved.", {"latest": turns, "baseline_median": med["turns"], "n": counts.get("turns"), "calls_per_solved": summary.get("calls_per_solved")})
         requests = summary.get("requests")
         traffic_ok = (
             summary.get("traffic_available") is True
+            and summary.get("traffic_status") in CERTIFIED_TRAFFIC_STATUSES
             and isinstance(requests, int)
             and requests >= 100
         )
         if traffic_ok:
-            noise = exact_error_ratio(summary)
+            noise_frac = exact_error_fraction(summary)
             if (
                 metric_ok.get("error_ratio")
                 and counts.get("error_ratio", 0) >= 7
-                and noise is not None
-                and isinstance(med.get("error_ratio"), (int, float))
-                and (dec(noise) - dec(med["error_ratio"])) * 100 >= Decimal("10")
+                and noise_frac is not None
+                and isinstance(exact_med.get("error_ratio"), Fraction)
+                and (noise_frac - exact_med["error_ratio"]) * 100 >= 10
             ):
-                add("noise_up", "alert", "4xx+5xx ratio is at least 10 percentage points above the same-config baseline median with at least 100 requests (exploratory heuristic).", {"latest_ratio": noise, "baseline_median_ratio": med["error_ratio"], "requests": requests, "n": counts.get("error_ratio")})
-            five_ratio = exact_5xx_ratio(summary)
+                add("noise_up", "alert", "4xx+5xx ratio is at least 10 percentage points above the same-config baseline median with at least 100 requests (exploratory heuristic).", {"latest_ratio": float(noise_frac), "baseline_median_ratio": med["error_ratio"], "requests": requests, "n": counts.get("error_ratio")})
+            five_frac = exact_5xx_fraction(summary)
             if (
                 metric_ok.get("http_5xx_ratio")
                 and counts.get("http_5xx_ratio", 0) >= 7
-                and five_ratio is not None
-                and isinstance(med.get("http_5xx_ratio"), (int, float))
-                and (dec(five_ratio) - dec(med["http_5xx_ratio"])) * 100 >= Decimal("10")
+                and five_frac is not None
+                and isinstance(exact_med.get("http_5xx_ratio"), Fraction)
+                and (five_frac - exact_med["http_5xx_ratio"]) * 100 >= 10
             ):
                 add(
                     "http_5xx_up",
                     "alert",
                     "5xx ratio is at least 10 percentage points above the same-config baseline median (exploratory heuristic).",
-                    {"latest_5xx": summary.get("http_5xx"), "requests": requests, "latest_5xx_ratio": five_ratio, "baseline_median_5xx_ratio": med["http_5xx_ratio"], "n": counts.get("http_5xx_ratio")},
+                    {"latest_5xx": summary.get("http_5xx"), "requests": requests, "latest_5xx_ratio": float(five_frac), "baseline_median_5xx_ratio": med["http_5xx_ratio"], "n": counts.get("http_5xx_ratio")},
                 )
     # Escalate only for scheduled first attempts against a distinct workflow run.
     for alert in alerts:
@@ -1724,10 +1839,10 @@ def window_stats(runs: list[dict[str, Any]], days: int, reference: dt.datetime |
     token_vals = [r.get("total_tokens") for r in final_runs if isinstance(r.get("total_tokens"), (int, float))]
     turn_vals = [r.get("turns") for r in final_runs if isinstance(r.get("turns"), (int, float))]
     error_vals = [
-        exact_error_ratio(r) for r in final_runs
-        if r.get("traffic_available") and isinstance(r.get("requests"), int) and r["requests"] >= 100
+        float(exact_error_fraction(r)) for r in final_runs
+        if r.get("traffic_available") and r.get("traffic_status") in CERTIFIED_TRAFFIC_STATUSES
+        and isinstance(r.get("requests"), int) and r["requests"] >= 100 and exact_error_fraction(r) is not None
     ]
-    error_vals = [v for v in error_vals if v is not None]
     return {
         "runs": len(window),
         "valid_scores": len(final_runs),
@@ -1828,7 +1943,7 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
 
     def timeout_observed(r: dict[str, Any]) -> bool:
         counts = r.get("task_status_counts") or {}
-        return r.get("exit_code") == 4 or counts.get("timeout", 0) > 0
+        return counts.get("timeout", 0) > 0
 
     def invalid_evidence(r: dict[str, Any]) -> bool:
         return r.get("scoring_status") in {"invalid", "not_run", "unknown"} or bool(r.get("failure_reason"))
@@ -1846,11 +1961,14 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
         )
 
     def fixed_budget_final(r: dict[str, Any]) -> bool:
+        counts = r.get("task_status_counts") or {}
         return (
             r.get("score_eligible") is True
             and r.get("scoring_status") == "final"
             and r.get("pass_rate") is not None
-            and (r.get("exit_code") not in (0, 3) or timeout_observed(r))
+            and counts.get("timeout", 0) > 0
+            and all(k in {"done", "timeout"} for k in counts)
+            and r.get("task_status_counts") != {}
         )
 
     execution_failure_count = sum(1 for r in runs if execution_failed(r))
@@ -1859,8 +1977,14 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
     invalid_evidence_count = sum(1 for r in runs if invalid_evidence(r))
     missing_artifact_count = sum(1 for r in runs if r.get("failure_reason") == "artifact_missing")
     report_failure_count = sum(1 for r in runs if not r.get("report_generated"))
-    healthy_runs = [r for r in runs if healthy_completion(r)]
-    fixed_budget_runs = [r for r in runs if fixed_budget_final(r)]
+    task_outcome_counts: collections.Counter[str] = collections.Counter()
+    for r in runs:
+        for status_name, count_value in (r.get("task_status_counts") or {}).items():
+            if isinstance(count_value, int) and count_value > 0:
+                task_outcome_counts[str(status_name)] += count_value
+    group_runs = trend_runs
+    healthy_runs = [r for r in group_runs if healthy_completion(r)]
+    fixed_budget_runs = [r for r in group_runs if fixed_budget_final(r)]
 
     def run_link(r: dict[str, Any] | None) -> str:
         if not r or not r.get("report_path"):
@@ -1928,14 +2052,25 @@ def render_index_html(runs: list[dict[str, Any]], focus: dict[str, Any] | None =
       {render_alert_list(alerts)}
     </section>"""
 
+    def med_col(rows: list[dict[str, Any]], field: str, fmt) -> str:
+        vals = [r.get(field) for r in rows if isinstance(r.get(field), (int, float)) and not isinstance(r.get(field), bool)]
+        if not vals:
+            return "— (n=0)"
+        return f"{fmt(median_or_none(vals))} (n={fint(len(vals))})"
+
+    group_label = (
+        f"scheduled attempt-1 metadata-complete strict group (n={len(group_runs)})"
+        if group_runs else "no comparable scheduled group"
+    )
     distribution_html = f"""
     <section class="card">
       <h2>Outcome distributions and failure prevalence</h2>
-      <table><thead><tr><th>Population</th><th>Runs</th><th>Median pass rate</th><th>Median tokens</th><th>Denominator</th></tr></thead><tbody>
-        <tr><td>Healthy completion (final, exit 0/3, all tasks done, stop confirmed)</td><td>{fint(len(healthy_runs))}</td><td>{esc(fpct(median_or_none([r.get('pass_rate') for r in healthy_runs])))}</td><td>{fint(median_or_none([r.get('total_tokens') for r in healthy_runs]))}</td><td>all archived runs={fint(len(runs))}</td></tr>
-        <tr><td>Fixed-budget final score-eligible (timeout/execution failure but confirmed final truth)</td><td>{fint(len(fixed_budget_runs))}</td><td>{esc(fpct(median_or_none([r.get('pass_rate') for r in fixed_budget_runs])))}</td><td>{fint(median_or_none([r.get('total_tokens') for r in fixed_budget_runs]))}</td><td>all archived runs={fint(len(runs))}</td></tr>
+      <p class="muted">Outcome medians below use only the {esc(group_label)}; all-archive operational failure counts are listed separately over {fint(len(runs))} archived runs. Medians are final-status only and report effective n.</p>
+      <table><thead><tr><th>Population (comparable group)</th><th>Runs</th><th>Median pass rate</th><th>Median tokens (ledger valid)</th><th>Denominator</th></tr></thead><tbody>
+        <tr><td>Healthy completion (final, exit 0/3, all tasks done, stop confirmed)</td><td>{fint(len(healthy_runs))}</td><td>{esc(med_col(healthy_runs, 'pass_rate', fpct))}</td><td>{fint(median_or_none([r.get('total_tokens') for r in healthy_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok']))} (n={fint(sum(1 for r in healthy_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok' and isinstance(r.get('total_tokens'), (int, float))))})</td><td>comparable group n={fint(len(group_runs))}</td></tr>
+        <tr><td>Fixed-budget final score-eligible (explicit task timeout, confirmed final truth)</td><td>{fint(len(fixed_budget_runs))}</td><td>{esc(med_col(fixed_budget_runs, 'pass_rate', fpct))}</td><td>{fint(median_or_none([r.get('total_tokens') for r in fixed_budget_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok']))} (n={fint(sum(1 for r in fixed_budget_runs if r.get('token_source') == 'llm_usage_ledger' and r.get('ledger_status') == 'ok' and isinstance(r.get('total_tokens'), (int, float))))})</td><td>comparable group n={fint(len(group_runs))}</td></tr>
       </tbody></table>
-      <p class="muted">Separate rates over {fint(len(runs))} archived runs: execution failure (exit not 0/3) {fint(execution_failure_count)} ({esc(f'{100*execution_failure_count/len(runs):.1f}%')}); task not done {fint(task_failure_count)} ({esc(f'{100*task_failure_count/len(runs):.1f}%')}); timeout observed {fint(timeout_count)} ({esc(f'{100*timeout_count/len(runs):.1f}%')}); invalid/not-run evidence or failure record {fint(invalid_evidence_count)} ({esc(f'{100*invalid_evidence_count/len(runs):.1f}%')}); missing artifact placeholder {fint(missing_artifact_count)}; report not generated {fint(report_failure_count)}; scoring statuses: {esc(', '.join(f'{k}={v}' for k,v in sorted(status_counts.items())))}.</p>
+      <p class="muted">Operational counts over all {fint(len(runs))} archived runs: execution failure (exit not 0/3) {fint(execution_failure_count)} ({esc(f'{100*execution_failure_count/len(runs):.1f}%')}); task not done {fint(task_failure_count)} ({esc(f'{100*task_failure_count/len(runs):.1f}%')}); explicit task timeout observed {fint(timeout_count)} ({esc(f'{100*timeout_count/len(runs):.1f}%')}); invalid/not-run evidence or failure record {fint(invalid_evidence_count)} ({esc(f'{100*invalid_evidence_count/len(runs):.1f}%')}); missing artifact placeholder {fint(missing_artifact_count)}; report not generated {fint(report_failure_count)}; task outcome counts: {esc(', '.join(f'{k}={v}' for k,v in sorted(task_outcome_counts.items())) or 'none')}; scoring statuses: {esc(', '.join(f'{k}={v}' for k,v in sorted(status_counts.items())))}.</p>
     </section>"""
 
     window_cards = []
@@ -2260,7 +2395,7 @@ def validate_public_detail(obj: Any, summary: dict[str, Any]) -> dict[str, Any]:
         if c.get("name") != name or c.get("category") != category:
             raise ValueError("case catalog mismatch")
         state = c.get("state")
-        if state not in {"solved", "unsolved", "unknown", "not_run"}:
+        if state not in CASE_STATES:
             raise ValueError("invalid case state")
         if state != expected_states.get(key, "unknown"):
             raise ValueError("case state mismatch")

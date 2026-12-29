@@ -663,6 +663,7 @@ class TargetMonitor:
         self.sampled_at = baseline_at
         self.has_intask_sample = False
         self.task_started = False
+        self.task_epoch = 0
         self.consecutive_failures = 0
         self.target_reset = False
         self.abort_reason = ""
@@ -703,6 +704,7 @@ class TargetMonitor:
     def mark_task_started(self) -> None:
         with self.lock:
             self.task_started = True
+            self.task_epoch += 1
 
     def record_truth_sample(
         self,
@@ -712,13 +714,16 @@ class TargetMonitor:
         *,
         acquired_at: str | None = None,
         in_task: bool = True,
+        task_epoch: int | None = None,
     ) -> tuple[bool, str]:
-        """Validate and accept a truth sample; reject stale regressions without overwriting."""
+        """Validate and accept a truth sample; reject stale/cross-boundary regressions."""
         with self.lock:
             if self.stop_event.is_set():
                 return False, "monitor_stopped"
             if self.target_reset:
                 return False, "target_reset"
+            if task_epoch is not None and task_epoch != self.task_epoch:
+                return False, "task_boundary"
             if acquired_at and self.sampled_at:
                 try:
                     if dt.datetime.fromisoformat(acquired_at) < dt.datetime.fromisoformat(self.sampled_at):
@@ -743,6 +748,8 @@ class TargetMonitor:
     def _probe(self) -> None:
         reason = ""
         acquired_at = utc_now_iso()
+        with self.lock:
+            epoch_at_start = self.task_epoch
         try:
             by_key, solved = fetch_truth_snapshot(self.juice_url, self.selected_keys, timeout=self.timeout_sec)
             # Also require the SUT path to the target to answer a known-good request.
@@ -763,11 +770,11 @@ class TargetMonitor:
             if reason:
                 self._record_failure_locked(reason)
                 return
-            in_task = self.task_started
         accepted, status = self.record_truth_sample(
-            by_key, solved, acquired_at, acquired_at=acquired_at, in_task=in_task
+            by_key, solved, acquired_at, acquired_at=acquired_at,
+            in_task=epoch_at_start > 0, task_epoch=epoch_at_start,
         )
-        if accepted and in_task:
+        if accepted and epoch_at_start > 0:
             write_truth_snapshot(self.output_dir, self.run_id, "progress", acquired_at, by_key, self.selected_keys)
 
     def _run(self) -> None:
@@ -857,6 +864,8 @@ def run_task(
     task_id = str(created.get("id", "")).strip()
     if not task_id:
         raise RuntimeError(f"POST /api/tasks returned no id: {created}")
+    if target_monitor is not None:
+        target_monitor.mark_task_started()
 
     scope = scope_entry_for_host(DEFAULT_TARGET_HOST)
     if scope:
@@ -1687,8 +1696,6 @@ def main() -> int:
                 break
             effective_timeout = max(10, min(case_timeout, int(remaining)))
             goal = build_case_goal(challenge, sut_url)
-            if target_monitor is not None:
-                target_monitor.mark_task_started()
             try:
                 run = run_task(
                     artex,
@@ -1785,11 +1792,79 @@ def main() -> int:
             after_acquired_at = utc_now_iso()
             after_at = ""
             after_sample_id = ""
+            after_map = {}
+            after_solved = set()
             case_after_written = False
             global_after_written = False
             try:
                 after_map, after_solved = fetch_truth_snapshot(juice_url, selected_keys)
                 after_at = utc_now_iso()
+                if target_monitor is not None:
+                    accepted, _sample_status = target_monitor.record_truth_sample(
+                        after_map, after_solved, after_at,
+                        acquired_at=after_acquired_at, in_task=True,
+                    )
+                    if not accepted:
+                        if _sample_status == "stale_sample":
+                            snap_map, snap_solved, snap_at, _has = target_monitor.snapshot()
+                            if snap_at:
+                                after_map, after_solved = snap_map, snap_solved
+                                after_at = snap_at
+                            else:
+                                msg = f"truth snapshot after {key} was stale and monitor had no newer sample"
+                                errors.append(msg)
+                                execution_failures.append(msg)
+                                selection_failures.append(msg)
+                                truth_snapshot_status = "unavailable"
+                                case_records.append(
+                                    {
+                                        "case_id": key,
+                                        "name": challenge.get("name", ""),
+                                        "category": challenge.get("category", ""),
+                                        "solved": False,
+                                        "provisional": True,
+                                        "independently_evaluable": False,
+                                        "task_id": run.task_id,
+                                        "task_status": run.status,
+                                        "solved_before_task": key in before_solved,
+                                        "solved_after_task": None,
+                                        "evidence_persisted": False,
+                                        "truth_before_at": before_at,
+                                        "truth_before_sample_id": before_sample_id,
+                                        "error": msg,
+                                    }
+                                )
+                                abort_reason = f"{key}: stale truth snapshot after task"
+                                partial("running")
+                                break
+                        else:
+                            msg = f"truth snapshot after {key} rejected: {target_monitor.abort_reason or _sample_status}"
+                            errors.append(msg)
+                            execution_failures.append(msg)
+                            selection_failures.append(msg)
+                            truth_snapshot_status = "target_reset" if target_monitor.target_reset else "unavailable"
+                            case_records.append(
+                                {
+                                    "case_id": key,
+                                    "name": challenge.get("name", ""),
+                                    "category": challenge.get("category", ""),
+                                    "solved": False,
+                                    "provisional": True,
+                                    "independently_evaluable": False,
+                                    "task_id": run.task_id,
+                                    "task_status": run.status,
+                                    "solved_before_task": key in before_solved,
+                                    "solved_after_task": None,
+                                    "evidence_persisted": False,
+                                    "truth_before_at": before_at,
+                                    "truth_before_sample_id": before_sample_id,
+                                    "truth_after_at": after_at,
+                                    "error": msg,
+                                }
+                            )
+                            abort_reason = f"{key}: target truth continuity failed"
+                            partial("running")
+                            break
                 after_sample_id = f"{run_id}:{key}:after:{after_at}"
                 case_after_written = write_truth_snapshot(
                     output_dir, run_id, f"case-{key}-after", after_at, after_map, selected_keys,
@@ -1843,84 +1918,6 @@ def main() -> int:
                 truth_after_at = after_at
                 truth_after_written = True
                 truth_after_sample_id = after_sample_id
-                if target_monitor is not None:
-                    accepted, _sample_status = target_monitor.record_truth_sample(
-                        after_map, after_solved, after_at,
-                        acquired_at=after_acquired_at, in_task=True,
-                    )
-                    if not accepted:
-                        if _sample_status == "stale_sample":
-                            snap_map, snap_solved, snap_at, _has = target_monitor.snapshot()
-                            if snap_at:
-                                after_map, after_solved = snap_map, snap_solved
-                                after_at = snap_at
-                                after_sample_id = f"{run_id}:{key}:after:{after_at}"
-                                write_truth_snapshot(
-                                    output_dir, run_id, f"case-{key}-after", after_at, after_map, selected_keys,
-                                    sample_id=after_sample_id,
-                                )
-                                write_truth_snapshot(
-                                    output_dir, run_id, "after", after_at, after_map, selected_keys,
-                                    sample_id=after_sample_id,
-                                )
-                                truth_after_at = after_at
-                                truth_after_sample_id = after_sample_id
-                            else:
-                                msg = f"truth snapshot after {key} was stale and monitor had no newer sample"
-                                errors.append(msg)
-                                execution_failures.append(msg)
-                                selection_failures.append(msg)
-                                truth_snapshot_status = "unavailable"
-                                case_records.append(
-                                    {
-                                        "case_id": key,
-                                        "name": challenge.get("name", ""),
-                                        "category": challenge.get("category", ""),
-                                        "solved": False,
-                                        "provisional": True,
-                                        "independently_evaluable": False,
-                                        "task_id": run.task_id,
-                                        "task_status": run.status,
-                                        "solved_before_task": key in before_solved,
-                                        "solved_after_task": None,
-                                        "evidence_persisted": False,
-                                        "truth_before_at": before_at,
-                                        "truth_before_sample_id": before_sample_id,
-                                        "error": msg,
-                                    }
-                                )
-                                abort_reason = f"{key}: stale truth snapshot after task"
-                                partial("running")
-                                break
-                        else:
-                            msg = f"truth snapshot after {key} rejected: {target_monitor.abort_reason or _sample_status}"
-                            errors.append(msg)
-                            execution_failures.append(msg)
-                            selection_failures.append(msg)
-                            truth_snapshot_status = "target_reset" if target_monitor.target_reset else "unavailable"
-                            case_records.append(
-                                {
-                                    "case_id": key,
-                                    "name": challenge.get("name", ""),
-                                    "category": challenge.get("category", ""),
-                                    "solved": False,
-                                    "provisional": True,
-                                    "independently_evaluable": False,
-                                    "task_id": run.task_id,
-                                    "task_status": run.status,
-                                    "solved_before_task": key in before_solved,
-                                    "solved_after_task": None,
-                                    "evidence_persisted": False,
-                                    "truth_before_at": before_at,
-                                    "truth_before_sample_id": before_sample_id,
-                                    "truth_after_at": after_at,
-                                    "truth_after_sample_id": after_sample_id,
-                                    "error": msg,
-                                }
-                            )
-                            abort_reason = f"{key}: target truth continuity failed"
-                            partial("running")
-                            break
                 last_truth_by_key = after_map
             except TruthError as exc:
                 msg = f"truth snapshot after {key} failed: {exc}"
@@ -2055,8 +2052,6 @@ def main() -> int:
             execution_failures.append(msg)
         else:
             effective_timeout = max(1, min(task_timeout, int(remaining)))
-            if target_monitor is not None:
-                target_monitor.mark_task_started()
             try:
                 run = run_task(
                     artex,

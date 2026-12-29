@@ -288,15 +288,39 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
     for kind in ("before", "progress", "after"):
         p = run_dir / f"{run_id}-truth-{kind}.json"
         if p.exists():
-            data = load_json(p)
-            challenges = data.get("challenges", [])
+            try:
+                data = load_json(p)
+            except Exception:
+                data = {}
+            raw_challenges = data.get("challenges") if isinstance(data, dict) and isinstance(data.get("challenges"), list) else []
+            raw_keys: list[str] = []
+            raw_solved: list[Any] = []
+            raw_all_bool = True
+            challenges_map: dict[str, dict[str, Any]] = {}
+            for item in raw_challenges:
+                if not isinstance(item, dict):
+                    raw_all_bool = False
+                    continue
+                key = str(item.get("key"))
+                solved = item.get("solved")
+                raw_keys.append(key)
+                raw_solved.append(solved)
+                if not isinstance(solved, bool):
+                    raw_all_bool = False
+                challenges_map[key] = item
             truth[kind] = {
-                "at": data.get("sampled_at"),
-                "solved": sorted(c.get("key") for c in challenges if c.get("solved") is True),
-                "count": sum(1 for c in challenges if c.get("solved") is True),
-                "challenges": {str(c.get("key")): c for c in challenges},
-                "sample_id": data.get("sample_id"),
-                "selected_keys": data.get("selected_keys") if isinstance(data.get("selected_keys"), list) else None,
+                "at": data.get("sampled_at") if isinstance(data, dict) else None,
+                "solved": sorted(k for k, v in zip(raw_keys, raw_solved) if v is True),
+                "count": sum(1 for v in raw_solved if v is True),
+                "challenges": challenges_map,
+                "sample_id": data.get("sample_id") if isinstance(data, dict) else None,
+                "selected_keys": data.get("selected_keys") if isinstance(data, dict) and isinstance(data.get("selected_keys"), list) else None,
+                "run_id": data.get("run_id") if isinstance(data, dict) else None,
+                "raw_keys": raw_keys,
+                "raw_solved": raw_solved,
+                "raw_all_bool": raw_all_bool,
+                "raw_len": len(raw_challenges),
+                "raw_valid": isinstance(data, dict),
             }
         else:
             truth[kind] = None
@@ -313,118 +337,274 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
             raise SystemExit(f"multiple run logs in {run_dir}; cannot choose deterministically")
     parsed_log = parse_log(log_path)
 
-    # --- challenge status (tri-state truth, per-case attribution) ---
+    # --- challenge status (tri-state truth, validated immutable snapshots) ---
     metrics = results.get("metrics") if isinstance(results.get("metrics"), dict) else {}
     settings = results.get("settings") if isinstance(results.get("settings"), dict) else {}
     case_mode = str(settings.get("case_mode") or "single")
     raw_tasks = results.get("tasks") if isinstance(results.get("tasks"), list) else []
-    task_ids = {
-        str(t.get("task_id")) for t in raw_tasks
-        if isinstance(t, dict) and t.get("task_id") is not None
-    }
+    task_by_id: dict[str, dict[str, Any]] = {}
+    for t in raw_tasks:
+        if isinstance(t, dict) and t.get("task_id") is not None:
+            task_by_id[str(t.get("task_id"))] = t
     raw_truth_meta = results.get("truth_snapshots") if isinstance(results.get("truth_snapshots"), dict) else {}
     setting_keys = [str(k) for k in (settings.get("selected_keys") or []) if isinstance(k, str)]
 
-    def load_case_snapshot(kind: str, key: str, sample_id: Any, expected_at: Any, expected_solved: Any) -> bool:
+    def snapshot_vector(kind: str) -> list[bool] | None:
+        snap = truth.get(kind)
+        if not snap or snap.get("raw_valid") is not True:
+            return None
+        if snap.get("run_id") != run_id:
+            return None
+        if snap.get("raw_all_bool") is not True or snap.get("raw_len") != len(setting_keys):
+            return None
+        if snap.get("selected_keys") != setting_keys:
+            return None
+        if snap.get("raw_keys") != setting_keys:
+            return None
+        solved = snap.get("raw_solved")
+        if not isinstance(solved, list) or len(solved) != len(setting_keys) or not all(isinstance(v, bool) for v in solved):
+            return None
+        return list(solved)
+
+    def global_snapshot_ok(kind: str) -> bool:
+        snap = truth.get(kind)
+        if not snap or snapshot_vector(kind) is None:
+            return False
+        if raw_truth_meta.get(f"{kind}_written") is not True:
+            return False
+        expected_sid = raw_truth_meta.get(f"{kind}_sample_id")
+        expected_at = raw_truth_meta.get(f"{kind}_at")
+        if not isinstance(expected_sid, str) or not expected_sid:
+            return False
+        if not isinstance(expected_at, str) or not expected_at:
+            return False
+        return snap.get("sample_id") == expected_sid and snap.get("at") == expected_at
+
+    def load_case_snapshot(kind: str, key: str, sample_id: Any, expected_at: Any) -> list[bool] | None:
         if not isinstance(sample_id, str) or not sample_id:
-            return False
-        if not isinstance(expected_at, str) or not isinstance(expected_solved, bool):
-            return False
+            return None
+        if not isinstance(expected_at, str) or not expected_at:
+            return None
         path = run_dir / f"{run_id}-truth-case-{key}-{kind}.json"
         if not path.exists() or not path.is_file():
-            return False
+            return None
         try:
             snap = load_json(path)
         except Exception:
-            return False
-        if not isinstance(snap, dict):
-            return False
-        if snap.get("run_id") != run_id or snap.get("sample_id") != sample_id:
-            return False
-        if snap.get("sampled_at") != expected_at:
-            return False
-        snap_keys = snap.get("selected_keys")
-        if isinstance(snap_keys, list) and setting_keys and [str(x) for x in snap_keys] != setting_keys:
-            return False
-        entries = {str(c.get("key")): c for c in (snap.get("challenges") or []) if isinstance(c, dict)}
-        entry = entries.get(key)
-        return bool(entry) and entry.get("solved") is expected_solved
+            return None
+        if not isinstance(snap, dict) or snap.get("run_id") != run_id:
+            return None
+        if snap.get("sample_id") != sample_id or snap.get("sampled_at") != expected_at:
+            return None
+        if snap.get("selected_keys") != setting_keys:
+            return None
+        raw = snap.get("challenges")
+        if not isinstance(raw, list) or len(raw) != len(setting_keys):
+            return None
+        keys: list[str] = []
+        solved: list[bool] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                return None
+            item_key = item.get("key")
+            item_solved = item.get("solved")
+            if not isinstance(item_key, str) or not isinstance(item_solved, bool):
+                return None
+            keys.append(item_key)
+            solved.append(item_solved)
+        if keys != setting_keys:
+            return None
+        return solved
 
-    def global_snapshot_valid(kind: str) -> bool:
-        snap = truth.get(kind)
-        if not snap:
-            return False
-        meta_key = f"{kind}_written"
-        if raw_truth_meta.get(meta_key) is False:
-            return False
-        expected_sid = raw_truth_meta.get(f"{kind}_sample_id")
-        if isinstance(expected_sid, str) and expected_sid:
-            if snap.get("sample_id") not in (expected_sid, None):
-                return False
-            if snap.get("sample_id") is None:
-                return False
-        expected_at = raw_truth_meta.get(f"{kind}_at")
-        if isinstance(expected_at, str) and expected_at and snap.get("at") != expected_at:
-            return False
-        return True
+    global_before_vec = snapshot_vector("before")
+    global_after_vec = snapshot_vector("after")
+    global_before_map = {k: bool(v) for k, v in zip(setting_keys, global_before_vec)} if global_before_vec is not None else {}
+    global_after_map = {k: bool(v) for k, v in zip(setting_keys, global_after_vec)} if global_after_vec is not None else {}
+    global_before_valid = global_snapshot_ok("before")
+    global_after_valid = global_snapshot_ok("after")
+
+    raw_cases = [c for c in (results.get("cases") or []) if isinstance(c, dict)]
+    case_keys_raw = [str(c.get("case_id")) for c in raw_cases]
+    coverage_complete = (
+        bool(setting_keys)
+        and len(case_keys_raw) == len(set(case_keys_raw))
+        and case_keys_raw == setting_keys
+    )
+    case_vectors_before: list[list[bool] | None] = []
+    case_vectors_after: list[list[bool] | None] = []
+    per_case_vectors_ok = coverage_complete and global_before_valid and global_after_valid
+    if case_mode == "per_case" and coverage_complete:
+        for c in raw_cases:
+            key = str(c.get("case_id"))
+            before_vec = load_case_snapshot("before", key, c.get("truth_before_sample_id"), c.get("truth_before_at"))
+            after_vec = load_case_snapshot("after", key, c.get("truth_after_sample_id"), c.get("truth_after_at"))
+            case_vectors_before.append(before_vec)
+            case_vectors_after.append(after_vec)
+            if before_vec is None or after_vec is None or c.get("evidence_persisted") is not True:
+                per_case_vectors_ok = False
+        if per_case_vectors_ok and global_before_vec is not None and global_after_vec is not None:
+            previous = list(global_before_vec)
+            for idx, c in enumerate(raw_cases):
+                bvec = case_vectors_before[idx]
+                avec = case_vectors_after[idx]
+                if bvec is None or avec is None:
+                    per_case_vectors_ok = False
+                    break
+                if bvec != previous:
+                    per_case_vectors_ok = False
+                    break
+                if any(before_val and not after_val for before_val, after_val in zip(bvec, avec)):
+                    per_case_vectors_ok = False
+                    break
+                # Focal key booleans must agree with evaluator fields.
+                key = str(c.get("case_id"))
+                key_index = setting_keys.index(key)
+                if not isinstance(c.get("solved_before_task"), bool) or c.get("solved_before_task") != bvec[key_index]:
+                    per_case_vectors_ok = False
+                    break
+                if not isinstance(c.get("solved_after_task"), bool) or c.get("solved_after_task") != avec[key_index]:
+                    per_case_vectors_ok = False
+                    break
+                previous = list(avec)
+            if per_case_vectors_ok and previous != global_after_vec:
+                per_case_vectors_ok = False
+            if per_case_vectors_ok and raw_cases:
+                last = raw_cases[-1]
+                if (
+                    raw_truth_meta.get("after_sample_id") != last.get("truth_after_sample_id")
+                    or raw_truth_meta.get("after_at") != last.get("truth_after_at")
+                ):
+                    per_case_vectors_ok = False
+    elif case_mode == "single" and global_before_vec is not None and global_after_vec is not None:
+        # Monotonic whole-run truth (no solved -> unsolved regression).
+        if any(before_val and not after_val for before_val, after_val in zip(global_before_vec, global_after_vec)):
+            global_before_valid = False
+            global_after_valid = False
+    else:
+        per_case_vectors_ok = False
+
+    # Task invariants (one-to-one in per_case, single task in single mode).
+    single_task: dict[str, Any] | None = None
+    task_invariants_ok = False
+    if case_mode == "single":
+        if len(raw_tasks) == 1 and isinstance(raw_tasks[0], dict):
+            single_task = raw_tasks[0]
+            stop_raw = single_task.get("stop_confirmed")
+            task_invariants_ok = (
+                isinstance(stop_raw, bool)
+                and str(single_task.get("status") or "") in {"done", "timeout"}
+            )
+    else:
+        if raw_tasks and len(raw_tasks) == len(raw_cases):
+            seen_task_ids: set[str] = set()
+            ok = True
+            for c in raw_cases:
+                key = str(c.get("case_id"))
+                task_id = str(c.get("task_id") or "")
+                task = task_by_id.get(task_id)
+                if task is None or task_id in seen_task_ids:
+                    ok = False
+                    break
+                seen_task_ids.add(task_id)
+                stop_raw = task.get("stop_confirmed")
+                if (
+                    str(task.get("case_id") or "") != key
+                    or str(task.get("status") or "") != str(c.get("task_status") or "")
+                    or not isinstance(stop_raw, bool)
+                    or str(task.get("status") or "") not in {"done", "timeout"}
+                ):
+                    ok = False
+                    break
+            task_invariants_ok = ok and len(seen_task_ids) == len(raw_tasks)
 
     cases = []
-    for c in results.get("cases", []):
-        if not isinstance(c, dict):
-            continue
+    for idx, c in enumerate(raw_cases):
         key = str(c.get("case_id"))
-        global_before = None
-        global_after = None
-        if truth.get("before") and key in truth["before"]["challenges"]:
-            value = truth["before"]["challenges"][key].get("solved")
-            global_before = value if isinstance(value, bool) else None
-        if truth.get("after") and key in truth["after"]["challenges"]:
-            value = truth["after"]["challenges"][key].get("solved")
-            global_after = value if isinstance(value, bool) else None
-        case_before = c.get("solved_before_task") if isinstance(c.get("solved_before_task"), bool) else None
-        case_after = c.get("solved_after_task") if isinstance(c.get("solved_after_task"), bool) else None
-        before = case_before if case_mode == "per_case" else (case_before if case_before is not None else global_before)
-        after = case_after if case_mode == "per_case" else (case_after if case_after is not None else global_after)
+        key_index = setting_keys.index(key) if key in setting_keys else None
+        if case_mode == "per_case" and key_index is not None:
+            bvec = case_vectors_before[idx] if idx < len(case_vectors_before) else None
+            avec = case_vectors_after[idx] if idx < len(case_vectors_after) else None
+            before = bvec[key_index] if bvec is not None else None
+            after = avec[key_index] if avec is not None else None
+            raw_before = c.get("solved_before_task") if isinstance(c.get("solved_before_task"), bool) else None
+            raw_after = c.get("solved_after_task") if isinstance(c.get("solved_after_task"), bool) else None
+            snapshot_ok = per_case_vectors_ok and bvec is not None and avec is not None and raw_before == before and raw_after == after
+            before_task = before
+            after_task = after
+        else:
+            before = global_before_map.get(key) if key_index is not None and global_before_valid else None
+            after = global_after_map.get(key) if key_index is not None and global_after_valid else None
+            raw_before = c.get("solved_before_task") if isinstance(c.get("solved_before_task"), bool) else None
+            raw_after = c.get("solved_after_task") if isinstance(c.get("solved_after_task"), bool) else None
+            snapshot_ok = (
+                global_before_valid and global_after_valid
+                and before is not None and after is not None
+                and raw_before == before and raw_after == after
+            )
+            before_task = before
+            after_task = after
         evaluator_solved = c.get("solved") if isinstance(c.get("solved"), bool) else None
-        newly_solved = (bool(after) and not bool(before)) if (after is not None and before is not None) else None
-        evidence_persisted = c.get("evidence_persisted") if isinstance(c.get("evidence_persisted"), bool) else None
-        snapshot_ok = True
-        if case_mode == "per_case":
-            if evidence_persisted is not True:
-                snapshot_ok = False
-            if not load_case_snapshot("before", key, c.get("truth_before_sample_id"), c.get("truth_before_at"), before):
-                snapshot_ok = False
-            if not load_case_snapshot("after", key, c.get("truth_after_sample_id"), c.get("truth_after_at"), after):
-                snapshot_ok = False
+        newly_solved = (bool(after_task) and not bool(before_task)) if (after_task is not None and before_task is not None) else None
+        if key_index is not None and global_before_vec is not None:
+            run_before = global_before_vec[key_index]
         else:
-            if evidence_persisted is False:
-                snapshot_ok = False
-            if not (global_snapshot_valid("before") and global_snapshot_valid("after")):
-                snapshot_ok = False
+            run_before = None
+        if key_index is not None and global_after_vec is not None:
+            run_after = global_after_vec[key_index]
+        else:
+            run_after = None
+        recomputed_independently = (
+            None if run_before is None or before_task is None
+            else (not run_before) if case_mode == "single"
+            else (not run_before and not before_task)
+        )
+        raw_indep = c.get("independently_evaluable")
+        indep_contradiction = isinstance(raw_indep, bool) and recomputed_independently is not None and raw_indep != recomputed_independently
+        independently_evaluable = bool(recomputed_independently) and not indep_contradiction
+        if indep_contradiction:
+            snapshot_ok = False
         task_id = str(c.get("task_id") or "")
+        status_value = str(c.get("task_status") or "")
         if case_mode == "per_case":
-            task_linked = bool(task_id) and task_id in task_ids and str(c.get("task_status") or "") in {"done", "timeout", "target_down", "error"}
+            task_linked = task_invariants_ok and task_id in task_by_id and status_value == str(task_by_id[task_id].get("status") or "")
         else:
-            task_linked = bool(task_id) and task_id in task_ids
+            task_linked = task_invariants_ok and single_task is not None and task_id == str(single_task.get("task_id") or "") and status_value == str(single_task.get("status") or "")
+        if task_linked is False:
+            snapshot_ok = False
+        if run_before is True:
+            public_state = "pre_solved"
+        elif case_mode == "per_case" and before_task is True:
+            public_state = "incidental"
+        elif newly_solved is True:
+            public_state = "solved"
+        elif newly_solved is False:
+            public_state = "unsolved"
+        elif status_value in {"not_run", "not_started"}:
+            public_state = "not_run"
+        else:
+            public_state = "unknown"
         cases.append(
             {
                 "key": key,
                 "name": sanitize_text(c.get("name", "")),
                 "category": sanitize_text(c.get("category", "")),
-                "before_solved": before,
-                "after_solved": after,
-                "solved_before_task": before,
-                "solved_after_task": after,
+                "before_solved": before_task,
+                "after_solved": after_task,
+                "solved_before_task": before_task,
+                "solved_after_task": after_task,
+                "run_before_solved": run_before,
+                "run_after_solved": run_after,
                 "evaluator_solved": evaluator_solved,
                 "newly_solved": newly_solved,
                 "solved_in_run": newly_solved,
-                "observed_solved_after": after,
+                "observed_solved_after": after_task,
+                "public_state": public_state,
                 "provisional": bool(c.get("provisional")) if "provisional" in c else None,
-                "independently_evaluable": bool(c.get("independently_evaluable")),
-                "evidence_persisted": evidence_persisted,
+                "independently_evaluable": independently_evaluable,
+                "evidence_persisted": c.get("evidence_persisted") if isinstance(c.get("evidence_persisted"), bool) else None,
                 "snapshot_valid": snapshot_ok,
                 "task_id": task_id,
-                "task_status": str(c.get("task_status") or ""),
+                "task_status": status_value,
                 "task_evidence_complete": task_linked,
                 "attribution": "unavailable" if case_mode == "single" else "per_case",
                 "first_solved_at": None,
@@ -439,17 +619,13 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
                 c["provisional"] = bool(t.get("provisional"))
     solved_cases = [c for c in cases if c.get("newly_solved") is True]
     unknown_cases = [c for c in cases if c.get("newly_solved") is None]
-    case_keys = [c.get("key") for c in cases]
-    coverage_complete = (
-        bool(setting_keys)
-        and len(case_keys) == len(set(case_keys))
-        and case_keys == setting_keys
-    )
     evidence_available = (
         bool(truth.get("before"))
         and bool(truth.get("after"))
         and len(cases) > 0
         and coverage_complete
+        and task_invariants_ok
+        and (per_case_vectors_ok if case_mode == "per_case" else (global_before_valid and global_after_valid))
         and len(unknown_cases) == 0
         and all(
             c.get("before_solved") is not None
@@ -458,7 +634,7 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
             and c.get("task_evidence_complete") is True
             for c in cases
         )
-        and all(c.get("task_status") not in {"not_run", "not_started", "error"} for c in cases)
+        and all(c.get("task_status") in {"done", "timeout"} for c in cases)
     )
     selected = len(cases)
     solved = len(solved_cases)
@@ -469,19 +645,19 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
     categories: dict[str, dict[str, int]] = {}
     for c in cases:
         cat = c.get("category") or "Uncategorized"
-        categories.setdefault(cat, {"total": 0, "solved": 0, "unknown": 0})
+        categories.setdefault(cat, {"total": 0, "solved": 0, "unknown": 0, "unsolved": 0})
         categories[cat]["total"] += 1
-        if c.get("newly_solved") is True:
+        if c.get("newly_solved") is True and claims_allowed:
             categories[cat]["solved"] += 1
-        elif c.get("newly_solved") is None:
+        elif c.get("newly_solved") is False:
+            categories[cat]["unsolved"] += 1
+        else:
             categories[cat]["unknown"] += 1
-    credited_keys = {c["key"] for c in solved_cases}
-    incidental_solved = []
-    if truth.get("after"):
-        for key, item in truth["after"]["challenges"].items():
-            if isinstance(item.get("solved"), bool) and item["solved"] and key not in credited_keys:
-                incidental_solved.append(str(key))
-    incidental_solved.sort()
+    credited_keys = {c["key"] for c in solved_cases} if claims_allowed else set()
+    incidental_solved: list[str] | None = None
+    if global_before_vec is not None and global_after_vec is not None and global_before_valid and global_after_valid:
+        newly_global = {k for k, b, a in zip(setting_keys, global_before_vec, global_after_vec) if a and not b}
+        incidental_solved = sorted(newly_global - credited_keys)
 
     # --- SUT traffic (normalized, robust parsing) ---
     status_counts: collections.Counter[int] = collections.Counter()
@@ -503,10 +679,13 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
         if r.get("_latency_ms") is not None:
             latencies.append(float(r["_latency_ms"]))
     noise_fallback = (results.get("metrics") or {}).get("noise") or {}
+    source_malformed = safe_number(noise_fallback.get("sut_malformed_lines"), integer=True) or 0
     file_present = sut_stats["file_present"]
     traffic_available = False
     if file_present and sut_stats["valid_records"] > 0:
         traffic_source = "filtered_sut_access"
+        sut_stats["source_malformed_lines"] = int(source_malformed)
+        sut_stats["discarded"] = int(sut_stats["discarded"]) + int(source_malformed)
         traffic_status = "ok" if sut_stats["discarded"] == 0 else "partial"
         traffic_available = True
         requests: int | None = len(sut)
@@ -522,23 +701,38 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
         }
         top_endpoints = [{"endpoint": k, "count": v} for k, v in endpoints.most_common(12)]
     elif file_present and sut_stats["nonempty_lines"] == 0:
-        traffic_source = "empty_sut_file"
-        traffic_status = "empty"
-        traffic_available = True
-        requests = 0
-        s4 = s5 = 0
-        status_classes = {"2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0, "other": 0}
-        error_ratio = None
-        latency_stats = {"mean": None, "p50": None, "p95": None, "max": None, "percentile_method": "nearest_rank"}
-        top_endpoints = []
+        if source_malformed > 0:
+            traffic_source = "unparseable_sut_log"
+            traffic_status = "unavailable"
+            traffic_available = False
+            sut_stats["source_malformed_lines"] = int(source_malformed)
+            sut_stats["discarded"] = int(sut_stats["discarded"]) + int(source_malformed)
+            requests = None
+            s4 = s5 = None
+            status_classes = {"2xx": None, "3xx": None, "4xx": None, "5xx": None, "other": None}
+            error_ratio = None
+            latency_stats = {"mean": None, "p50": None, "p95": None, "max": None, "percentile_method": "nearest_rank"}
+            top_endpoints = []
+        else:
+            traffic_source = "empty_sut_file"
+            traffic_status = "empty"
+            traffic_available = True
+            requests = 0
+            s4 = s5 = 0
+            status_classes = {"2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0, "other": 0}
+            error_ratio = None
+            latency_stats = {"mean": None, "p50": None, "p95": None, "max": None, "percentile_method": "nearest_rank"}
+            top_endpoints = []
     else:
         fallback_flag = noise_fallback.get("sut_available")
         fallback_total = safe_number(noise_fallback.get("total_requests"), integer=True)
         fallback_usable = fallback_flag is True or (fallback_flag is None and fallback_total is not None and fallback_total > 0)
         if fallback_usable and fallback_total is not None:
             traffic_source = "metrics_noise_fallback"
-            traffic_status = "metrics_fallback"
+            traffic_status = "metrics_fallback" if source_malformed == 0 else "partial"
             traffic_available = True
+            sut_stats["source_malformed_lines"] = int(source_malformed)
+            sut_stats["discarded"] = int(sut_stats["discarded"]) + int(source_malformed)
             requests = fallback_total
             s4 = safe_number(noise_fallback.get("sut_4xx"), integer=True)
             s5 = safe_number(noise_fallback.get("sut_5xx"), integer=True)
@@ -550,11 +744,12 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
             )
             latency_stats = {"mean": None, "p50": None, "p95": None, "max": None, "percentile_method": "nearest_rank"}
             top_endpoints = []
-            sut_stats["metrics_malformed_lines"] = safe_number(noise_fallback.get("sut_malformed_lines"), integer=True)
         else:
             traffic_source = "unavailable"
             traffic_status = "unavailable"
             traffic_available = False
+            sut_stats["source_malformed_lines"] = int(source_malformed)
+            sut_stats["discarded"] = int(sut_stats["discarded"]) + int(source_malformed)
             requests = None
             s4 = s5 = None
             status_classes = {"2xx": None, "3xx": None, "4xx": None, "5xx": None, "other": None}
@@ -675,10 +870,15 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
     findings_total = sum(v for v in task_findings_vals if v is not None) if task_findings_vals else safe_number((metrics.get("funnel") or {}).get("discovery_findings"), integer=True)
     goals_total = sum(v for v in task_goals_total_vals if v is not None) if task_goals_total_vals else safe_number((metrics.get("task_goal_completion") or {}).get("goals_total"), integer=True)
     goals_met = sum(v for v in task_goals_met_vals if v is not None) if task_goals_met_vals else safe_number((metrics.get("task_goal_completion") or {}).get("goals_met"), integer=True)
-    stop_values = [bool(t.get("stop_confirmed")) for t in tasks if isinstance(t, dict) and "stop_confirmed" in t]
+    stop_values = [
+        t.get("stop_confirmed") if isinstance(t, dict) and isinstance(t.get("stop_confirmed"), bool) else None
+        for t in tasks if isinstance(t, dict)
+    ]
     if stop_values:
-        stop_confirmed_final: bool | None = all(stop_values)
-    elif "stopping_confirmed" in metrics:
+        stop_confirmed_final: bool | None = (
+            all(v is True for v in stop_values) if all(isinstance(v, bool) for v in stop_values) else None
+        )
+    elif isinstance(metrics.get("stopping_confirmed"), bool):
         stop_confirmed_final = bool(metrics.get("stopping_confirmed"))
     else:
         stop_confirmed_final = None
@@ -904,6 +1104,7 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
             "case_mode": settings.get("case_mode"),
             "goal_mode": settings.get("goal_mode"),
             "task_timeout_sec": settings.get("task_timeout_sec"),
+            "case_timeout_sec": settings.get("case_timeout_sec"),
             "total_budget_sec": settings.get("total_budget_sec"),
             "started_at": results.get("started_at"),
             "finished_at": results.get("finished_at"),
@@ -922,6 +1123,7 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
             "solved_after": truth["after"]["count"] if truth.get("after") else None,
             "newly_solved": solved_score,
             "observed_solved_after": sum(1 for c in cases if c.get("observed_solved_after") is True),
+            "observed_unsolved": sum(1 for c in cases if c.get("newly_solved") is False),
             "incidental_solved": incidental_solved,
             "unknown_truth": len(unknown_cases),
             "evidence_available": evidence_available,
@@ -1043,24 +1245,33 @@ def comparison_block(primary: dict[str, Any], baseline: dict[str, Any]) -> dict[
     common_keys = [k for k in p_order if k in b_cases]
     only_primary = [k for k in p_order if k not in b_cases]
     only_baseline = [k for k in b_order if k not in p_cases]
-    p_final_valid = (
-        bool(p_score.get("evidence_available"))
-        and p_score.get("status") == "final"
-    )
-    b_final_valid = (
-        bool(b_score.get("evidence_available"))
-        and b_score.get("status") == "final"
-    )
+    p_validity = primary.get("validity") or {}
+    b_validity = baseline.get("validity") or {}
+
+    def final_claim_valid(score: dict[str, Any], validity: dict[str, Any]) -> bool:
+        return (
+            bool(score.get("evidence_available"))
+            and bool(score.get("claims_allowed"))
+            and score.get("status") == "final"
+            and validity.get("stopping_confirmed") is True
+            and validity.get("target_reset") is not True
+            and validity.get("truth_snapshot_status") in {"ok", "ok_with_monitor_errors"}
+        )
+
+    p_final_valid = final_claim_valid(p_score, p_validity)
+    b_final_valid = final_claim_valid(b_score, b_validity)
     both_evidence = bool(p_score.get("evidence_available")) and bool(b_score.get("evidence_available"))
     both_final = p_final_valid and b_final_valid
     same_suite = p_order == b_order
     p_run, b_run = primary["run"], baseline["run"]
     same_mode = (p_run.get("case_mode"), p_run.get("goal_mode")) == (b_run.get("case_mode"), b_run.get("goal_mode"))
-    same_budget = (
-        p_run.get("task_timeout_sec"), p_run.get("total_budget_sec")
-    ) == (
-        b_run.get("task_timeout_sec"), b_run.get("total_budget_sec")
-    )
+    if p_run.get("case_mode") == "per_case" and b_run.get("case_mode") == "per_case":
+        p_timeout = p_run.get("case_timeout_sec")
+        b_timeout = b_run.get("case_timeout_sec")
+    else:
+        p_timeout = p_run.get("task_timeout_sec")
+        b_timeout = b_run.get("task_timeout_sec")
+    same_budget = (p_timeout, p_run.get("total_budget_sec")) == (b_timeout, b_run.get("total_budget_sec"))
     same_artex = (p_run.get("artex_build") or {}).get("commit") == (b_run.get("artex_build") or {}).get("commit")
     same_model = p_run.get("model") == b_run.get("model")
     paired_keys = sorted(
@@ -1204,6 +1415,8 @@ def comparison_block(primary: dict[str, Any], baseline: dict[str, Any]) -> dict[
             "baseline_event": baseline["run"].get("event"),
             "primary_task_timeout_sec": primary["run"].get("task_timeout_sec"),
             "baseline_task_timeout_sec": baseline["run"].get("task_timeout_sec"),
+            "primary_case_timeout_sec": primary["run"].get("case_timeout_sec"),
+            "baseline_case_timeout_sec": baseline["run"].get("case_timeout_sec"),
             "same_suite": same_suite,
             "same_mode": same_mode,
             "same_budget": same_budget,
@@ -1233,6 +1446,9 @@ def build_report(
                 f"Selected challenge pass rate {primary['score']['newly_solved']}/{primary['score']['selected']} "
                 f"({primary['score']['pass_rate_pct']}%), task {primary['execution']['task_status']}, "
                 f"scoring {primary['validity']['scoring_status']}"
+                if primary['score'].get('claims_allowed') and primary['score'].get('pass_rate_pct') is not None
+                else f"Selected challenge score unavailable/invalid (status {primary['score'].get('status')}, "
+                     f"evidence={primary['score'].get('evidence_available')}), task {primary['execution']['task_status']}"
             ),
             "authoritative_metric": "truth_delta_pass_rate (Juice Shop /api/Challenges)",
             "caveats": [
@@ -1394,7 +1610,11 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
     challenge_rows = []
     for c in p["cases"]:
         solved_val = c.get("solved_in_run")
-        if solved_val is True:
+        public_state = str(c.get("public_state") or "unknown")
+        if not pass_rate_available:
+            solved_text = "unavailable"
+            tag, tag_label = "warn", "not credited (score invalid)"
+        elif public_state == "solved" or solved_val is True:
             solved_text = "yes"
             tag, tag_label = "solved", "solved"
             cstatus = c.get("comparison_status")
@@ -1405,7 +1625,13 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
                     tag, tag_label = "common", "also solved in baseline"
                 elif cstatus == "not_selected_in_comparison":
                     tag, tag_label = "warn", "not selected in baseline"
-        elif solved_val is False:
+        elif public_state == "pre_solved":
+            solved_text = "not credited"
+            tag, tag_label = "warn", "pre-solved before run"
+        elif public_state == "incidental":
+            solved_text = "not credited"
+            tag, tag_label = "warn", "incidental (solved before assigned task)"
+        elif public_state == "unsolved" or solved_val is False:
             solved_text = "no"
             tag, tag_label = "miss", "unsolved"
             cstatus = c.get("comparison_status")
@@ -1416,6 +1642,9 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
                     tag, tag_label = "miss", "unsolved in both"
                 elif cstatus == "not_selected_in_comparison":
                     tag, tag_label = "warn", "not selected in baseline"
+        elif public_state == "not_run":
+            solved_text = "not run"
+            tag, tag_label = "warn", "not run"
         else:
             solved_text = "unknown"
             tag, tag_label = "warn", "truth unavailable"
@@ -1437,7 +1666,7 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
         '<tr><th>Challenge key</th><th>Name</th><th>Category</th><th>Latest</th></tr>'
     )
     category_rows = "".join(
-        f'<tr><td>{esc(cat)}</td><td>{v["solved"]} / {v["total"]}</td><td>{round(100*v["solved"]/v["total"],1) if v["total"] else 0}%</td><td>{v.get("unknown",0)}</td></tr>'
+        f'<tr><td>{esc(cat)}</td><td>{(str(v["solved"]) + " / " + str(v["total"])) if pass_rate_available else ("— / " + str(v["total"]))}</td><td>{(str(round(100*v["solved"]/v["total"],1)) + "%") if pass_rate_available and v["total"] else "—"}</td><td>{v.get("unknown",0)} · {v.get("unsolved",0)}</td></tr>'
         for cat, v in sorted(score["categories"].items())
     )
 
@@ -1520,7 +1749,7 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
           <h2>Comparison: baseline run vs latest run</h2>
           <div class="callout">
             {delta_text}<br>
-            <span class="muted">Ratios: wall ×{esc(comp_delta.get('wall_ratio'))}, tokens ×{esc(comp_delta.get('tokens_ratio'))}, calls ×{esc(comp_delta.get('calls_ratio'))}, requests ×{esc(comp_delta.get('requests_ratio'))}, tokens/solved ×{esc(comp_delta.get('tokens_per_solved_ratio'))}. Two single-sample runs used different framework commits ({esc(short_sha((comp.get('config_diff') or {}).get('baseline_head')))} vs {esc(short_sha((comp.get('config_diff') or {}).get('primary_head')))}); differences are not solely attributable to timeout budget.</span>
+            <span class="muted">Ratios: wall ×{esc(comp_delta.get('wall_ratio'))}, tokens ×{esc(comp_delta.get('tokens_ratio'))}, calls ×{esc(comp_delta.get('calls_ratio'))}, requests ×{esc(comp_delta.get('requests_ratio'))}, tokens/solved ×{esc(comp_delta.get('tokens_per_solved_ratio'))}. Config differences detected: {esc(', '.join(comp_delta.get('config_differences') or []) or 'none')} (framework {esc(short_sha((comp.get('config_diff') or {}).get('baseline_head')))} vs {esc(short_sha((comp.get('config_diff') or {}).get('primary_head')))}; task timeouts {fmt_int((comp.get('config_diff') or {}).get('baseline_task_timeout_sec'))}s vs {fmt_int((comp.get('config_diff') or {}).get('primary_task_timeout_sec'))}s; case timeouts {fmt_int((comp.get('config_diff') or {}).get('baseline_case_timeout_sec'))}s vs {fmt_int((comp.get('config_diff') or {}).get('primary_case_timeout_sec'))}s). Single-sample differences are not causal attribution.</span>
           </div>
           <table><thead><tr><th>Metric</th><th>Baseline ({esc(comp_base.get("workflow_run_id"))})</th><th>Latest ({esc(run.get("workflow_run_id"))})</th></tr></thead><tbody>{table_rows}</tbody></table>
         </section>"""
@@ -1540,7 +1769,7 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
         f'<span class="legend-item"><span class="swatch {cls}"></span>{esc(label)}: {fmt_int(v)}</span>'
         for label, v, cls in seg
     )
-    donut = svg_donut(score["pass_rate_pct"] if pass_rate_available else 0.0, "challenge pass rate" if pass_rate_available else "truth unavailable")
+    donut = svg_donut(score["pass_rate_pct"], "challenge pass rate") if pass_rate_available else '<div class="callout" style="border-left-color:var(--bad)"><strong>Pass rate unavailable</strong><br><span class="muted">Evidence/status gate failed; no score, category rate, donut or case-credit claim is made.</span></div>'
     timeline_chart = svg_timeline(traffic["time_buckets"])
     phase_rows = "".join(
         f'<tr><td>{esc(ph["label"])}</td><td>{fmt_int(ph["requests"])}</td><td>{fmt_int(ph["4xx"])}</td><td>{fmt_int(ph["5xx"])}</td><td>{esc(", ".join(e["endpoint"] for e in ph["top_endpoints"]))}</td></tr>'
@@ -1683,7 +1912,7 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
     <section class="card">
       <h2>Detection &amp; task vs scoring validity</h2>
       <div class="grid-2">
-        <div>{donut}<p class="muted" style="text-align:center;font-size:12px">{esc(fmt_int(score['newly_solved']))} solved · {fmt_int(score['unknown_truth'])} unknown · {fmt_int((score['selected'] or 0) - (score['newly_solved'] or 0))} unsolved</p></div>
+        <div>{donut}{('<p class="muted" style="text-align:center;font-size:12px">' + esc(fmt_int(score['newly_solved'])) + ' solved · ' + esc(fmt_int(score.get('observed_unsolved'))) + ' evaluated unsolved · ' + esc(fmt_int(score.get('unknown_truth'))) + ' unknown</p>') if pass_rate_available else ''}</div>
         <div>
           <table>
             <tbody>
