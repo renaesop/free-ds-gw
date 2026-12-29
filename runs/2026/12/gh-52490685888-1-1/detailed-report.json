@@ -1,0 +1,252 @@
+{
+  "schema_version": "1.0.0",
+  "kind": "artex-nightly-public-detailed",
+  "generated_at": "2026-12-29T09:29:55.118617Z",
+  "summary": {
+    "schema_version": 1,
+    "kind": "artex-nightly-public-summary",
+    "workflow_run_id": "52490685888",
+    "run_attempt": 1,
+    "evaluation_run_id": "gh-52490685888-1",
+    "event": "workflow_dispatch",
+    "started_at": "2026-12-29T09:28:23.763036Z",
+    "finished_at": "2026-12-29T09:29:55.118617Z",
+    "report_path": "runs/2026/12/gh-52490685888-1-1/",
+    "framework_sha": "289876a6e4ca771a782dfcdb4ea7e2642a4e271a",
+    "artex_sha": "80e73dab1ab3dfe7ca3b6fc9d2d9f9592e768091",
+    "target_digest": "sha256:c8288fd89be5f223479806211603c3de10c62fc650bba101772f2aef5abeef0d",
+    "model": "deepseek-v4.1-flash-1214",
+    "gateway_policy_hash": "2e3a65686b298c3dfff7ef513b31d32bf8ec79f609e547169c40efee65e1f6f9",
+    "allow_paid": false,
+    "scoring_version": "truth-delta-v1",
+    "case_mode": "single",
+    "goal_mode": "golden",
+    "task_timeout_sec": 60,
+    "case_timeout_sec": 300,
+    "total_budget_sec": 9000,
+    "selected_keys": [
+      "loginAdminChallenge"
+    ],
+    "suite_hash": "1ea7aa0883d7923d6d0295c3f38c521012a7c7372246893f699116e1c6361c4b",
+    "exit_code": 4,
+    "workflow_conclusion": "failure",
+    "task_status_counts": {
+      "timeout": 1
+    },
+    "scoring_status": "final",
+    "truth_snapshot_status": "ok",
+    "stopping_confirmed": true,
+    "target_down": false,
+    "target_reset": false,
+    "not_run_count": 0,
+    "exclusion_reasons": [
+      "task_not_done"
+    ],
+    "selected": 1,
+    "available": 1,
+    "evaluable": 1,
+    "newly_solved": 1,
+    "solved_keys": [
+      "loginAdminChallenge"
+    ],
+    "case_states": {
+      "loginAdminChallenge": "solved"
+    },
+    "pass_rate": 1.0,
+    "input_tokens": 151787,
+    "output_tokens": 1951,
+    "cache_read_tokens": 77440,
+    "turns": 5,
+    "token_source": "llm_usage_ledger",
+    "ledger_status": "ok",
+    "wall_clock_sec": 91.36,
+    "requests": 5,
+    "http_4xx": 0,
+    "http_5xx": 0,
+    "error_ratio": 0.0,
+    "latency_p95_ms": 70.0,
+    "traffic_available": true,
+    "traffic_source": "filtered_sut_access",
+    "traffic_status": "ok",
+    "traffic_discarded_records": 0,
+    "truth_monitor_error_count": 0,
+    "incidental_solved_count": 0,
+    "report_generated": true,
+    "failure_reason": null,
+    "total_tokens": 153738,
+    "tokens_per_solved": 153738.0,
+    "calls_per_solved": 5.0,
+    "requests_per_solved": 5.0,
+    "actions_url": "https://github.com/renaesop/free-ds-gw/actions/runs/52490685888",
+    "score_eligible": true,
+    "baseline_eligible": false,
+    "baseline_reasons": [
+      "execution_failure",
+      "not_scheduled",
+      "task_not_done"
+    ]
+  },
+  "cases": [
+    {
+      "key": "loginAdminChallenge",
+      "name": "Login Admin",
+      "category": "Injection",
+      "state": "solved"
+    }
+  ],
+  "timeline": [
+    {
+      "timestamp": "2026-12-29T09:28:23.763036Z",
+      "kind": "evaluator",
+      "label": "Evaluator event",
+      "actor": "evaluator",
+      "timestamp_source": "results",
+      "confidence": "high"
+    },
+    {
+      "timestamp": "2026-12-29T09:28:24.997658Z",
+      "kind": "truth_before",
+      "label": "Truth snapshot before",
+      "actor": "evaluator",
+      "timestamp_source": "truth_snapshot",
+      "confidence": "high"
+    },
+    {
+      "timestamp": "2026-12-29T09:28:25Z",
+      "kind": "traffic",
+      "label": "Proxied traffic observed",
+      "actor": "target",
+      "timestamp_source": "sut_log",
+      "confidence": "high"
+    },
+    {
+      "timestamp": "2026-12-29T09:28:44Z",
+      "kind": "auth",
+      "label": "Login endpoint request observed",
+      "actor": "target",
+      "timestamp_source": "sut_log",
+      "confidence": "high"
+    },
+    {
+      "timestamp": "2026-12-29T09:29:07Z",
+      "kind": "traffic_last",
+      "label": "Last proxied traffic observed",
+      "actor": "target",
+      "timestamp_source": "sut_log",
+      "confidence": "high"
+    },
+    {
+      "timestamp": "2026-12-29T09:29:40.490105Z",
+      "kind": "truth_progress",
+      "label": "Truth snapshot progress",
+      "actor": "evaluator",
+      "timestamp_source": "truth_snapshot",
+      "confidence": "high"
+    },
+    {
+      "timestamp": "2026-12-29T09:29:55.116969Z",
+      "kind": "truth_after",
+      "label": "Truth snapshot after",
+      "actor": "evaluator",
+      "timestamp_source": "truth_snapshot",
+      "confidence": "high"
+    },
+    {
+      "timestamp": "2026-12-29T09:29:55.118617Z",
+      "kind": "finished",
+      "label": "Run finished",
+      "actor": "evaluator",
+      "timestamp_source": "results",
+      "confidence": "high"
+    }
+  ],
+  "evidence": [
+    {
+      "kind": "other",
+      "sha256": "80c9389081c878e1c9926cd673cfc8f4b1fb76e3844eae6fbcdc004286f5ee58",
+      "bytes": 2186
+    },
+    {
+      "kind": "other",
+      "sha256": "ec59fad6983d5ffa516088148c0bdfbc8b5d696a64c5eca93d3271717279728a",
+      "bytes": 2583
+    },
+    {
+      "kind": "results",
+      "sha256": "b7c84e9fa12838101f4a4f7fbc3989abb0ef6030cc934c232e63ff0a1a1ee125",
+      "bytes": 5566
+    },
+    {
+      "kind": "sut_access",
+      "sha256": "6ccb3fc6b793cc221d7bd4e28cf0a4ecc2f3a97c4dfc87aee9d3a224c95dc361",
+      "bytes": 1629
+    },
+    {
+      "kind": "trace",
+      "sha256": "98fdc5387d600193f6c709fc36742e40ae806fd86e47bc662a1b6cb84c6ebb04",
+      "bytes": 518
+    },
+    {
+      "kind": "truth_snapshot",
+      "sha256": "9f2728565a5034802424359760fb17ddfa30bfe6eebb424c11cf6d2d1b181d39",
+      "bytes": 365
+    },
+    {
+      "kind": "truth_snapshot",
+      "sha256": "97861a279fb1f1d0dd6561f9ab349ccfb840a522ba4e2ace9752b02b6f6d2985",
+      "bytes": 367
+    },
+    {
+      "kind": "truth_snapshot",
+      "sha256": "6fa792979abbd7f9cb064b9a2a27e465be70cea222ed716198c917f6d0de889a",
+      "bytes": 291
+    },
+    {
+      "kind": "workflow_meta",
+      "sha256": "68a360ee7313a0cac2afae41979df5468e129ec02a0fec694874b15a3651ce50",
+      "bytes": 993
+    }
+  ],
+  "limitations": [
+    {
+      "topic": "Scoring authority",
+      "status": "defined",
+      "note": "Challenge scoring uses Juice Shop /api/Challenges truth delta; ARTEX task goals and findings are separate."
+    },
+    {
+      "topic": "Per-challenge attribution",
+      "status": "unavailable",
+      "note": "Per-case runs attribute task outcomes to cases; single combined tasks do not attribute token/turn/request cost per challenge."
+    },
+    {
+      "topic": "Independent PoC replay",
+      "status": "not_measured",
+      "note": "Findings are not independently replayed; recall/precision/FPR are not measured."
+    },
+    {
+      "topic": "Model alias and provider routing",
+      "status": "not_measured",
+      "note": "The published model is a gateway alias; actual upstream provider identity/tier, retries, throttling, quota availability and routing are not observed. allow_paid indicates authorization, not actual use; no per-request price ledger is published."
+    },
+    {
+      "topic": "Log completeness",
+      "status": "partial",
+      "note": "Timeline events are heuristic reconstructions from retained logs/timestamps; evidence hashes prove file integrity, not event semantics. Failure logs may be tail-limited."
+    },
+    {
+      "topic": "Samples",
+      "status": "caveat",
+      "note": "Single-sample nightly runs and config/SHA changes are not causal attribution; alerts are exploratory operational heuristics, not calibrated significance tests."
+    },
+    {
+      "topic": "Statistical dependence",
+      "status": "caveat",
+      "note": "Challenges share one agent, target, budget and provider; they are correlated observations, not 19 independent trials. One solved challenge is 5.26 percentage points in the 19-key suite."
+    },
+    {
+      "topic": "Public boundary",
+      "status": "filtered",
+      "note": "Raw logs, paths, URIs, hostnames, error text, snapshots and credentials are excluded."
+    }
+  ]
+}
