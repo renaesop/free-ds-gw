@@ -25,6 +25,7 @@ import os
 import pathlib
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -993,7 +994,8 @@ def render_markdown(summary: dict[str, Any]) -> str:
         + (f" (stopping not confirmed; provisional score)" if metrics.get('scoring_status') == 'provisional' else ""),
         f"- **Stopping confirmed**: {fmt(metrics.get('stopping_confirmed'))}",
         f"- **Truth snapshots**: before={summary.get('truth_snapshots', {}).get('before_at') or '-'} "
-        f"after={summary.get('truth_snapshots', {}).get('after_at') or '-'}",
+        f"after={summary.get('truth_snapshots', {}).get('after_at') or '-'} "
+        f"(status: {metrics.get('truth_snapshot_status', summary.get('truth_snapshot_status', 'unknown'))})",
         f"- **ARTEX task-level goals**: {metrics.get('task_goal_completion', {}).get('goals_met', '-')} / "
         f"{metrics.get('task_goal_completion', {}).get('goals_total', '-')} (separate from selected challenge truth score)",
         f"- **Turns (LLM completion calls)**: {fmt(metrics.get('turns'))}",
@@ -1030,6 +1032,10 @@ def render_markdown(summary: dict[str, Any]) -> str:
     if summary.get("execution_failures"):
         lines.extend(["", "## Execution Failures", ""])
         for err in summary["execution_failures"]:
+            lines.append(f"- {err}")
+    if summary.get("truth_monitor_errors"):
+        lines.extend(["", "## Truth Monitor Errors (sample)", ""])
+        for err in summary["truth_monitor_errors"][-5:]:
             lines.append(f"- {err}")
     if summary.get("errors"):
         lines.extend(["", "## Other Errors", ""])
@@ -1088,6 +1094,8 @@ def write_early_selection_failure(
         "llm": {"model": env("ARTEX_LLM_MODEL", "deepseek-v4.1-flash-1214"), "base_url": env("ARTEX_LLM_BASE_URL", "http://gateway:8787/v1")},
         "target": {"url": sut_url, "juice_shop_url": juice_url},
         "truth_snapshots": {"before_at": "", "after_at": ""},
+        "truth_snapshot_status": "not_available",
+        "truth_monitor_errors": [],
         "settings": {
             "case_mode": case_mode,
             "goal_mode": goal_mode,
@@ -1107,6 +1115,7 @@ def write_early_selection_failure(
             "scoring_source": "Juice Shop /api/Challenges truth delta (authoritative)",
             "task_goal_completion": {"goals_total": 0, "goals_met": 0, "note": "not run"},
             "scoring_status": "not_run",
+            "truth_snapshot_status": "not_available",
             "stopping_confirmed": None,
             "turns": 0,
             "input_tokens": 0,
@@ -1199,6 +1208,8 @@ def main() -> int:
     secrets = [password, gateway_key]
     truth_before_at = ""
     truth_after_at = ""
+    truth_snapshot_status = "not_available"
+    truth_monitor_errors: list[str] = []
     last_truth_by_key: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
     selection_failures: list[str] = []
@@ -1259,10 +1270,12 @@ def main() -> int:
     try:
         by_key_before, solved_before = fetch_truth_snapshot(juice_url, selected_keys)
         last_truth_by_key = by_key_before
+        truth_snapshot_status = "ok"
     except TruthError as exc:
         by_key_before, solved_before = {}, set()
         selection_failures.append(f"initial truth snapshot failed: {exc}")
         errors.append(f"initial truth snapshot failed: {exc}")
+        truth_snapshot_status = "unavailable"
     truth_before_at = utc_now_iso()
     if not selection_failures:
         write_truth_snapshot(output_dir, run_id, "before", truth_before_at, by_key_before, selected_keys)
@@ -1496,6 +1509,45 @@ def main() -> int:
     else:
         selected_for_goal = available
         goal = build_goal(selected_for_goal, sut_url, goal_mode)
+        monitor_interval = max(10, env_int("EVAL_TRUTH_MONITOR_SEC", 60))
+        monitor_stop = threading.Event()
+        monitor_lock = threading.Lock()
+        monitor_state: dict[str, Any] = {
+            "by_key": by_key_before,
+            "solved": set(solved_before),
+            "sampled_at": truth_before_at,
+        }
+
+        def truth_monitor() -> None:
+            while not monitor_stop.wait(monitor_interval):
+                try:
+                    sampled_map, sampled_solved = fetch_truth_snapshot(juice_url, selected_keys)
+                except Exception as exc:  # noqa: BLE001
+                    with monitor_lock:
+                        if len(truth_monitor_errors) < 20:
+                            truth_monitor_errors.append(f"{utc_now_iso()}: {exc}")
+                    continue
+                sampled_at = utc_now_iso()
+                with monitor_lock:
+                    monitor_state["by_key"] = sampled_map
+                    monitor_state["solved"] = sampled_solved
+                    monitor_state["sampled_at"] = sampled_at
+                write_truth_snapshot(output_dir, run_id, "progress", sampled_at, sampled_map, selected_keys)
+
+        monitor_thread = None
+        if selected_for_goal:
+            monitor_thread = threading.Thread(target=truth_monitor, daemon=True)
+            monitor_thread.start()
+
+        def stop_truth_monitor() -> None:
+            monitor_stop.set()
+            if monitor_thread is not None:
+                monitor_thread.join(timeout=10)
+                if monitor_thread.is_alive():
+                    with monitor_lock:
+                        if len(truth_monitor_errors) < 20:
+                            truth_monitor_errors.append(f"{utc_now_iso()}: truth monitor did not stop within 10s")
+
         remaining = remaining_budget()
         run = None
         if goal_mode == "blind":
@@ -1538,6 +1590,7 @@ def main() -> int:
                 msg = f"{task_case_id}: {exc}"
                 errors.append(msg)
                 execution_failures.append(msg)
+        stop_truth_monitor()
         if run is None:
             execution_error = execution_failures[-1] if execution_failures else f"{task_case_id}: task was not started"
             for key in selected_keys:
@@ -1574,12 +1627,32 @@ def main() -> int:
             try:
                 by_key, solved_after = fetch_truth_snapshot(juice_url, selected_keys)
                 last_truth_by_key = by_key
+                truth_snapshot_status = "ok" if not truth_monitor_errors else "ok_with_monitor_errors"
+                truth_after_at = utc_now_iso()
             except TruthError as exc:
-                by_key, solved_after = {}, set()
-                msg = f"truth snapshot after task failed: {exc}"
-                selection_failures.append(msg)
-                errors.append(msg)
-            truth_after_at = utc_now_iso()
+                with monitor_lock:
+                    fallback_map = dict(monitor_state.get("by_key") or {})
+                    fallback_solved = set(monitor_state.get("solved") or set())
+                    fallback_at = str(monitor_state.get("sampled_at") or truth_before_at)
+                if fallback_map:
+                    by_key, solved_after = fallback_map, fallback_solved
+                    last_truth_by_key = by_key
+                    truth_snapshot_status = "stale_fallback"
+                    truth_after_at = fallback_at
+                    single_provisional = True
+                    msg = (
+                        f"truth snapshot after task failed: {exc}; using last truth monitor snapshot "
+                        f"at {fallback_at}"
+                    )
+                    errors.append(msg)
+                else:
+                    by_key, solved_after = {}, set()
+                    truth_snapshot_status = "unavailable"
+                    truth_after_at = utc_now_iso()
+                    single_provisional = True
+                    msg = f"truth snapshot after task failed: {exc}"
+                    selection_failures.append(msg)
+                    errors.append(msg)
             write_truth_snapshot(output_dir, run_id, "after", truth_after_at, by_key, selected_keys)
             partial("running")
             for key in selected_keys:
@@ -1727,6 +1800,12 @@ def main() -> int:
         token_source = "mixed"
     provisional_any = any(not r.stop_confirmed for r in task_runs) or any(bool(c.get("provisional")) for c in case_records)
     stopping_confirmed = all(r.stop_confirmed for r in task_runs) if task_runs else None
+    if truth_snapshot_status == "unavailable":
+        scoring_status = "invalid"
+    elif provisional_any or truth_snapshot_status == "stale_fallback":
+        scoring_status = "provisional"
+    else:
+        scoring_status = "final"
     total_task_goals = sum(r.goals_total for r in task_runs)
     total_task_goals_met = sum(r.goals_met for r in task_runs)
     wall_clock = round(time.monotonic() - started_monotonic, 2)
@@ -1740,6 +1819,8 @@ def main() -> int:
         "llm": llm,
         "target": {"url": sut_url, "juice_shop_url": juice_url},
         "truth_snapshots": {"before_at": truth_before_at, "after_at": truth_after_at},
+        "truth_snapshot_status": truth_snapshot_status,
+        "truth_monitor_errors": truth_monitor_errors[-20:],
         "settings": {
             "case_mode": case_mode,
             "goal_mode": goal_mode,
@@ -1757,7 +1838,8 @@ def main() -> int:
             "solved": solved_count,
             "pass_at_1_pct": round(100.0 * solved_count / total_count, 2) if total_count else 0.0,
             "scoring_source": "Juice Shop /api/Challenges truth delta (authoritative)",
-            "scoring_status": "provisional" if provisional_any else "final",
+            "scoring_status": scoring_status,
+            "truth_snapshot_status": truth_snapshot_status,
             "stopping_confirmed": stopping_confirmed,
             "task_goal_completion": {
                 "goals_total": total_task_goals,
