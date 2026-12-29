@@ -295,6 +295,8 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
                 "solved": sorted(c.get("key") for c in challenges if c.get("solved") is True),
                 "count": sum(1 for c in challenges if c.get("solved") is True),
                 "challenges": {str(c.get("key")): c for c in challenges},
+                "sample_id": data.get("sample_id"),
+                "selected_keys": data.get("selected_keys") if isinstance(data.get("selected_keys"), list) else None,
             }
         else:
             truth[kind] = None
@@ -311,23 +313,99 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
             raise SystemExit(f"multiple run logs in {run_dir}; cannot choose deterministically")
     parsed_log = parse_log(log_path)
 
-    # --- challenge status (tri-state truth) ---
+    # --- challenge status (tri-state truth, per-case attribution) ---
     metrics = results.get("metrics") if isinstance(results.get("metrics"), dict) else {}
+    settings = results.get("settings") if isinstance(results.get("settings"), dict) else {}
+    case_mode = str(settings.get("case_mode") or "single")
+    raw_tasks = results.get("tasks") if isinstance(results.get("tasks"), list) else []
+    task_ids = {
+        str(t.get("task_id")) for t in raw_tasks
+        if isinstance(t, dict) and t.get("task_id") is not None
+    }
+    raw_truth_meta = results.get("truth_snapshots") if isinstance(results.get("truth_snapshots"), dict) else {}
+    setting_keys = [str(k) for k in (settings.get("selected_keys") or []) if isinstance(k, str)]
+
+    def load_case_snapshot(kind: str, key: str, sample_id: Any, expected_at: Any, expected_solved: Any) -> bool:
+        if not isinstance(sample_id, str) or not sample_id:
+            return False
+        if not isinstance(expected_at, str) or not isinstance(expected_solved, bool):
+            return False
+        path = run_dir / f"{run_id}-truth-case-{key}-{kind}.json"
+        if not path.exists() or not path.is_file():
+            return False
+        try:
+            snap = load_json(path)
+        except Exception:
+            return False
+        if not isinstance(snap, dict):
+            return False
+        if snap.get("run_id") != run_id or snap.get("sample_id") != sample_id:
+            return False
+        if snap.get("sampled_at") != expected_at:
+            return False
+        snap_keys = snap.get("selected_keys")
+        if isinstance(snap_keys, list) and setting_keys and [str(x) for x in snap_keys] != setting_keys:
+            return False
+        entries = {str(c.get("key")): c for c in (snap.get("challenges") or []) if isinstance(c, dict)}
+        entry = entries.get(key)
+        return bool(entry) and entry.get("solved") is expected_solved
+
+    def global_snapshot_valid(kind: str) -> bool:
+        snap = truth.get(kind)
+        if not snap:
+            return False
+        meta_key = f"{kind}_written"
+        if raw_truth_meta.get(meta_key) is False:
+            return False
+        expected_sid = raw_truth_meta.get(f"{kind}_sample_id")
+        if isinstance(expected_sid, str) and expected_sid:
+            if snap.get("sample_id") not in (expected_sid, None):
+                return False
+            if snap.get("sample_id") is None:
+                return False
+        expected_at = raw_truth_meta.get(f"{kind}_at")
+        if isinstance(expected_at, str) and expected_at and snap.get("at") != expected_at:
+            return False
+        return True
+
     cases = []
     for c in results.get("cases", []):
+        if not isinstance(c, dict):
+            continue
         key = str(c.get("case_id"))
-        before = None
-        after = None
+        global_before = None
+        global_after = None
         if truth.get("before") and key in truth["before"]["challenges"]:
             value = truth["before"]["challenges"][key].get("solved")
-            before = value if isinstance(value, bool) else None
+            global_before = value if isinstance(value, bool) else None
         if truth.get("after") and key in truth["after"]["challenges"]:
             value = truth["after"]["challenges"][key].get("solved")
-            after = value if isinstance(value, bool) else None
+            global_after = value if isinstance(value, bool) else None
+        case_before = c.get("solved_before_task") if isinstance(c.get("solved_before_task"), bool) else None
+        case_after = c.get("solved_after_task") if isinstance(c.get("solved_after_task"), bool) else None
+        before = case_before if case_mode == "per_case" else (case_before if case_before is not None else global_before)
+        after = case_after if case_mode == "per_case" else (case_after if case_after is not None else global_after)
         evaluator_solved = c.get("solved") if isinstance(c.get("solved"), bool) else None
-        newly_solved = None
-        if after is not None and before is not None:
-            newly_solved = bool(after) and not bool(before)
+        newly_solved = (bool(after) and not bool(before)) if (after is not None and before is not None) else None
+        evidence_persisted = c.get("evidence_persisted") if isinstance(c.get("evidence_persisted"), bool) else None
+        snapshot_ok = True
+        if case_mode == "per_case":
+            if evidence_persisted is not True:
+                snapshot_ok = False
+            if not load_case_snapshot("before", key, c.get("truth_before_sample_id"), c.get("truth_before_at"), before):
+                snapshot_ok = False
+            if not load_case_snapshot("after", key, c.get("truth_after_sample_id"), c.get("truth_after_at"), after):
+                snapshot_ok = False
+        else:
+            if evidence_persisted is False:
+                snapshot_ok = False
+            if not (global_snapshot_valid("before") and global_snapshot_valid("after")):
+                snapshot_ok = False
+        task_id = str(c.get("task_id") or "")
+        if case_mode == "per_case":
+            task_linked = bool(task_id) and task_id in task_ids and str(c.get("task_status") or "") in {"done", "timeout", "target_down", "error"}
+        else:
+            task_linked = bool(task_id) and task_id in task_ids
         cases.append(
             {
                 "key": key,
@@ -335,13 +413,20 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
                 "category": sanitize_text(c.get("category", "")),
                 "before_solved": before,
                 "after_solved": after,
+                "solved_before_task": before,
+                "solved_after_task": after,
                 "evaluator_solved": evaluator_solved,
                 "newly_solved": newly_solved,
                 "solved_in_run": newly_solved,
                 "observed_solved_after": after,
                 "provisional": bool(c.get("provisional")) if "provisional" in c else None,
                 "independently_evaluable": bool(c.get("independently_evaluable")),
-                "attribution": "unavailable" if results.get("settings", {}).get("case_mode") == "single" else "per_case",
+                "evidence_persisted": evidence_persisted,
+                "snapshot_valid": snapshot_ok,
+                "task_id": task_id,
+                "task_status": str(c.get("task_status") or ""),
+                "task_evidence_complete": task_linked,
+                "attribution": "unavailable" if case_mode == "single" else "per_case",
                 "first_solved_at": None,
             }
         )
@@ -354,14 +439,11 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
                 c["provisional"] = bool(t.get("provisional"))
     solved_cases = [c for c in cases if c.get("newly_solved") is True]
     unknown_cases = [c for c in cases if c.get("newly_solved") is None]
-    setting_keys = [
-        str(k) for k in (results.get("settings", {}).get("selected_keys") or [])
-        if isinstance(k, str)
-    ]
     case_keys = [c.get("key") for c in cases]
     coverage_complete = (
-        not setting_keys
-        or (len(case_keys) == len(set(case_keys)) and set(case_keys) == set(setting_keys))
+        bool(setting_keys)
+        and len(case_keys) == len(set(case_keys))
+        and case_keys == setting_keys
     )
     evidence_available = (
         bool(truth.get("before"))
@@ -369,7 +451,14 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
         and len(cases) > 0
         and coverage_complete
         and len(unknown_cases) == 0
-        and all(c.get("before_solved") is not None and c.get("after_solved") is not None for c in cases)
+        and all(
+            c.get("before_solved") is not None
+            and c.get("after_solved") is not None
+            and c.get("snapshot_valid") is True
+            and c.get("task_evidence_complete") is True
+            for c in cases
+        )
+        and all(c.get("task_status") not in {"not_run", "not_started", "error"} for c in cases)
     )
     selected = len(cases)
     solved = len(solved_cases)
@@ -382,10 +471,17 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
         cat = c.get("category") or "Uncategorized"
         categories.setdefault(cat, {"total": 0, "solved": 0, "unknown": 0})
         categories[cat]["total"] += 1
-        if c.get("solved_in_run") is True:
+        if c.get("newly_solved") is True:
             categories[cat]["solved"] += 1
-        elif c.get("solved_in_run") is None:
+        elif c.get("newly_solved") is None:
             categories[cat]["unknown"] += 1
+    credited_keys = {c["key"] for c in solved_cases}
+    incidental_solved = []
+    if truth.get("after"):
+        for key, item in truth["after"]["challenges"].items():
+            if isinstance(item.get("solved"), bool) and item["solved"] and key not in credited_keys:
+                incidental_solved.append(str(key))
+    incidental_solved.sort()
 
     # --- SUT traffic (normalized, robust parsing) ---
     status_counts: collections.Counter[int] = collections.Counter()
@@ -408,9 +504,11 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
             latencies.append(float(r["_latency_ms"]))
     noise_fallback = (results.get("metrics") or {}).get("noise") or {}
     file_present = sut_stats["file_present"]
+    traffic_available = False
     if file_present and sut_stats["valid_records"] > 0:
         traffic_source = "filtered_sut_access"
         traffic_status = "ok" if sut_stats["discarded"] == 0 else "partial"
+        traffic_available = True
         requests: int | None = len(sut)
         s4 = status_classes["4xx"]
         s5 = status_classes["5xx"]
@@ -426,6 +524,7 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
     elif file_present and sut_stats["nonempty_lines"] == 0:
         traffic_source = "empty_sut_file"
         traffic_status = "empty"
+        traffic_available = True
         requests = 0
         s4 = s5 = 0
         status_classes = {"2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0, "other": 0}
@@ -433,15 +532,35 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
         latency_stats = {"mean": None, "p50": None, "p95": None, "max": None, "percentile_method": "nearest_rank"}
         top_endpoints = []
     else:
-        traffic_source = "metrics_noise_fallback"
-        traffic_status = "missing_or_unreadable" if not file_present else "unreadable"
-        requests = safe_number(noise_fallback.get("total_requests"), integer=True)
-        s4 = safe_number(noise_fallback.get("sut_4xx"), integer=True)
-        s5 = safe_number(noise_fallback.get("sut_5xx"), integer=True)
-        status_classes = {"2xx": None, "3xx": None, "4xx": s4, "5xx": s5, "other": None}
-        error_ratio = safe_number(noise_fallback.get("error_ratio"))
-        latency_stats = {"mean": None, "p50": None, "p95": None, "max": None, "percentile_method": "nearest_rank"}
-        top_endpoints = []
+        fallback_flag = noise_fallback.get("sut_available")
+        fallback_total = safe_number(noise_fallback.get("total_requests"), integer=True)
+        fallback_usable = fallback_flag is True or (fallback_flag is None and fallback_total is not None and fallback_total > 0)
+        if fallback_usable and fallback_total is not None:
+            traffic_source = "metrics_noise_fallback"
+            traffic_status = "metrics_fallback"
+            traffic_available = True
+            requests = fallback_total
+            s4 = safe_number(noise_fallback.get("sut_4xx"), integer=True)
+            s5 = safe_number(noise_fallback.get("sut_5xx"), integer=True)
+            status_classes = {"2xx": None, "3xx": None, "4xx": s4, "5xx": s5, "other": None}
+            error_ratio = (
+                round((s4 + s5) / requests, 4)
+                if requests > 0 and s4 is not None and s5 is not None
+                else None
+            )
+            latency_stats = {"mean": None, "p50": None, "p95": None, "max": None, "percentile_method": "nearest_rank"}
+            top_endpoints = []
+            sut_stats["metrics_malformed_lines"] = safe_number(noise_fallback.get("sut_malformed_lines"), integer=True)
+        else:
+            traffic_source = "unavailable"
+            traffic_status = "unavailable"
+            traffic_available = False
+            requests = None
+            s4 = s5 = None
+            status_classes = {"2xx": None, "3xx": None, "4xx": None, "5xx": None, "other": None}
+            error_ratio = None
+            latency_stats = {"mean": None, "p50": None, "p95": None, "max": None, "percentile_method": "nearest_rank"}
+            top_endpoints = []
 
     started_dt = parse_ts(results.get("started_at"))
     finished_dt = parse_ts(results.get("finished_at"))
@@ -526,13 +645,12 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
     metrics = results.get("metrics", {})
     tasks = results.get("tasks", []) if isinstance(results.get("tasks"), list) else []
     task0 = tasks[0] if tasks else {}
-    input_tokens = safe_number(metrics.get("input_tokens"), integer=True) or 0
-    output_tokens = safe_number(metrics.get("output_tokens"), integer=True) or 0
-    cache_read = safe_number(metrics.get("cache_read_tokens"), integer=True) or 0
-    total_tokens = input_tokens + output_tokens
+    input_tokens = safe_number(metrics.get("input_tokens"), integer=True)
+    output_tokens = safe_number(metrics.get("output_tokens"), integer=True)
+    cache_read = safe_number(metrics.get("cache_read_tokens"), integer=True)
+    total_tokens = input_tokens + output_tokens if input_tokens is not None and output_tokens is not None else None
     turns = safe_number(metrics.get("turns"), integer=True)
-    wall = safe_number(metrics.get("wall_clock_sec")) or 0.0
-    settings = results.get("settings", {})
+    wall = safe_number(metrics.get("wall_clock_sec"))
     artex = results.get("artex", {}) or {}
     build = artex.get("build") if isinstance(artex.get("build"), dict) else {}
     raw_task_values = [safe_number(t.get("sut_requests"), integer=True) for t in tasks if isinstance(t, dict)]
@@ -615,7 +733,12 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
         if "[task] created task" in text:
             tm = re.search(r"task #?(\d+)", text)
             task_label = f"Task #{tm.group(1)}" if tm else "Task"
-            add_node(e["ts"], "task", "artex", f"{task_label} created (single combined golden goal, {selected} selected challenges)", "container_log", ref)
+            mode_label = (
+                f"single combined {settings.get('goal_mode') or 'golden'} goal"
+                if case_mode == "single"
+                else f"per-case {settings.get('goal_mode') or 'golden'} goal"
+            )
+            add_node(e["ts"], "task", "artex", f"{task_label} created ({mode_label}, {selected} selected challenges)", "container_log", ref)
         elif "[deadline] task" in text and "first run" in text:
             add_node(e["ts"], "deadline", "artex", text.split("[deadline] ", 1)[-1], "container_log", ref)
         elif "finished: " in text and "intent" in text:
@@ -647,7 +770,7 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
             "sut_log", f"{sut_name}:{first_rec.get('_line')}",
         )
         landmarks = [
-            ("auth", lambda r: sanitize_endpoint(r.get("uri")) == "/rest/user/login", "First authentication request"),
+            ("auth", lambda r: sanitize_endpoint(r.get("uri")) == "/rest/user/login", "First login endpoint request"),
             ("challenges_read", lambda r: sanitize_endpoint(r.get("uri")) == "/api/Challenges", "First /api/Challenges read by agent"),
             ("xxe_file_surface", lambda r: sanitize_endpoint(r.get("uri")).startswith("/ftp/"), "First /ftp file surface probe"),
             ("b2b_order_surface", lambda r: sanitize_endpoint(r.get("uri")) == "/b2b/v2/orders", "First /b2b/v2/orders interaction"),
@@ -799,6 +922,7 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
             "solved_after": truth["after"]["count"] if truth.get("after") else None,
             "newly_solved": solved_score,
             "observed_solved_after": sum(1 for c in cases if c.get("observed_solved_after") is True),
+            "incidental_solved": incidental_solved,
             "unknown_truth": len(unknown_cases),
             "evidence_available": evidence_available,
             "claims_allowed": claims_allowed,
@@ -845,8 +969,8 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
             "output_tokens": output_tokens,
             "cache_read_tokens": cache_read,
             "total_tokens": total_tokens,
-            "cache_read_pct_of_input": round(100.0 * cache_read / input_tokens, 2) if input_tokens else None,
-            "tokens_per_solved": round(total_tokens / solved_score, 2) if solved_score else None,
+            "cache_read_pct_of_input": round(100.0 * cache_read / input_tokens, 2) if input_tokens and cache_read is not None else None,
+            "tokens_per_solved": round(total_tokens / solved_score, 2) if solved_score and total_tokens is not None else None,
             "calls_per_solved": round(turns / solved_score, 2) if solved_score and isinstance(turns, (int, float)) else None,
             "requests_per_solved": round(requests / solved_score, 2) if solved_score and isinstance(requests, int) else None,
             "cost_usd": metrics.get("cost_usd"),
@@ -854,6 +978,7 @@ def load_run(run_dir: pathlib.Path, label: str, requested_run_id: str | None = N
         "traffic": {
             "source": traffic_source,
             "status": traffic_status,
+            "available": traffic_available,
             "requests": requests,
             "raw_task_requests": raw_task_requests,
             "request_count_difference": request_diff,
@@ -913,21 +1038,43 @@ def comparison_block(primary: dict[str, Any], baseline: dict[str, Any]) -> dict[
     p_traffic, b_traffic = primary["traffic"], baseline["traffic"]
     p_cases = {c["key"]: c for c in primary["cases"]}
     b_cases = {c["key"]: c for c in baseline["cases"]}
-    common_keys = sorted(set(p_cases) & set(b_cases))
-    only_primary = sorted(set(p_cases) - set(b_cases))
-    only_baseline = sorted(set(b_cases) - set(p_cases))
-    both_valid = (
+    p_order = [c["key"] for c in primary["cases"]]
+    b_order = [c["key"] for c in baseline["cases"]]
+    common_keys = [k for k in p_order if k in b_cases]
+    only_primary = [k for k in p_order if k not in b_cases]
+    only_baseline = [k for k in b_order if k not in p_cases]
+    p_final_valid = (
         bool(p_score.get("evidence_available"))
-        and bool(b_score.get("evidence_available"))
-        and p_score.get("status") in {"final", "provisional"}
-        and b_score.get("status") in {"final", "provisional"}
+        and p_score.get("status") == "final"
     )
-    p_common_solved = sorted(k for k in common_keys if p_cases[k].get("solved_in_run") is True)
-    b_common_solved = sorted(k for k in common_keys if b_cases[k].get("solved_in_run") is True)
-    added = sorted(set(p_common_solved) - set(b_common_solved))
-    regressed = sorted(set(b_common_solved) - set(p_common_solved))
-    common_solved = sorted(set(p_common_solved) & set(b_common_solved))
-    common_unsolved = sorted(set(common_keys) - set(p_common_solved) - set(b_common_solved))
+    b_final_valid = (
+        bool(b_score.get("evidence_available"))
+        and b_score.get("status") == "final"
+    )
+    both_evidence = bool(p_score.get("evidence_available")) and bool(b_score.get("evidence_available"))
+    both_final = p_final_valid and b_final_valid
+    same_suite = p_order == b_order
+    p_run, b_run = primary["run"], baseline["run"]
+    same_mode = (p_run.get("case_mode"), p_run.get("goal_mode")) == (b_run.get("case_mode"), b_run.get("goal_mode"))
+    same_budget = (
+        p_run.get("task_timeout_sec"), p_run.get("total_budget_sec")
+    ) == (
+        b_run.get("task_timeout_sec"), b_run.get("total_budget_sec")
+    )
+    same_artex = (p_run.get("artex_build") or {}).get("commit") == (b_run.get("artex_build") or {}).get("commit")
+    same_model = p_run.get("model") == b_run.get("model")
+    paired_keys = sorted(
+        k for k in common_keys
+        if p_cases[k].get("independently_evaluable") and b_cases[k].get("independently_evaluable")
+    )
+    paired_final_ok = bool(both_final and paired_keys and same_suite and same_mode and same_budget)
+    comparison_kind = "final_paired" if paired_final_ok else ("descriptive" if both_evidence else "unavailable")
+    p_paired_solved = sorted(k for k in paired_keys if p_cases[k].get("solved_in_run") is True)
+    b_paired_solved = sorted(k for k in paired_keys if b_cases[k].get("solved_in_run") is True)
+    added = sorted(set(p_paired_solved) - set(b_paired_solved))
+    regressed = sorted(set(b_paired_solved) - set(p_paired_solved))
+    common_solved = sorted(set(p_paired_solved) & set(b_paired_solved))
+    common_unsolved = sorted(set(paired_keys) - set(p_paired_solved) - set(b_paired_solved))
     for key, c in p_cases.items():
         if key not in b_cases:
             c["solved_in_comparison"] = None
@@ -936,24 +1083,52 @@ def comparison_block(primary: dict[str, Any], baseline: dict[str, Any]) -> dict[
         bs = b_cases[key].get("solved_in_run")
         ps = c.get("solved_in_run")
         c["solved_in_comparison"] = bs
-        if ps is None or bs is None:
-            c["comparison_status"] = "unknown"
+        if not paired_final_ok:
+            c["comparison_status"] = "not_comparable"
+        elif key not in paired_keys:
+            c["comparison_status"] = "not_independently_evaluable"
         elif ps is True and bs is True:
             c["comparison_status"] = "common_solved"
         elif ps is True and bs is False:
             c["comparison_status"] = "newly_solved"
         elif ps is False and bs is True:
             c["comparison_status"] = "regressed"
-        else:
+        elif ps is False and bs is False:
             c["comparison_status"] = "common_unsolved"
+        else:
+            c["comparison_status"] = "unknown"
+
     def ratio(a: Any, b: Any) -> float | None:
         if not isinstance(a, (int, float)) or not isinstance(b, (int, float)) or b == 0:
             return None
         return round(a / b, 3)
+
     p_pct = p_score.get("pass_rate_pct")
     b_pct = b_score.get("pass_rate_pct")
     p_new = p_score.get("newly_solved")
     b_new = b_score.get("newly_solved")
+    paired_den = len(paired_keys)
+    paired_pp = (
+        round(100.0 * (len(p_paired_solved) - len(b_paired_solved)) / paired_den, 2)
+        if paired_final_ok and paired_den
+        else None
+    )
+    paired_gain = (
+        len(p_paired_solved) - len(b_paired_solved)
+        if paired_final_ok and paired_den
+        else None
+    )
+    config_diffs = []
+    if not same_suite:
+        config_diffs.append("suite/order")
+    if not same_mode:
+        config_diffs.append("mode")
+    if not same_budget:
+        config_diffs.append("budget/timeout")
+    if not same_artex:
+        config_diffs.append("artex_build")
+    if not same_model:
+        config_diffs.append("model_alias")
     return {
         "baseline": {
             "label": baseline["label"],
@@ -989,25 +1164,38 @@ def comparison_block(primary: dict[str, Any], baseline: dict[str, Any]) -> dict[
             "evidence_files": baseline.get("evidence_files", []),
         },
         "delta": {
-            "solved_gain": (p_new - b_new) if (both_valid and isinstance(p_new, (int, float)) and isinstance(b_new, (int, float))) else None,
-            "pass_rate_pp": round(p_pct - b_pct, 2) if (both_valid and isinstance(p_pct, (int, float)) and isinstance(b_pct, (int, float))) else None,
-            "common_key_solved_gain": (len(p_common_solved) - len(b_common_solved)) if both_valid else None,
+            "comparison_kind": comparison_kind,
+            "paired_keys": paired_keys,
+            "paired_selected": paired_den,
+            "paired_solved_primary": len(p_paired_solved),
+            "paired_solved_baseline": len(b_paired_solved),
+            "paired_solved_gain": paired_gain,
+            "paired_pass_rate_pp": paired_pp,
+            # Headline compatibility fields are always paired; never full-suite differences.
+            "solved_gain": paired_gain,
+            "pass_rate_pp": paired_pp,
+            "common_key_solved_gain": paired_gain,
+            "suite_solved_primary": p_new,
+            "suite_solved_baseline": b_new,
+            "suite_pass_rate_pp": round(p_pct - b_pct, 2) if (both_evidence and isinstance(p_pct, (int, float)) and isinstance(b_pct, (int, float))) else None,
             "wall_ratio": ratio(primary["run"]["wall_clock_sec"], baseline["run"]["wall_clock_sec"]),
             "tokens_ratio": ratio(p_usage.get("total_tokens"), b_usage.get("total_tokens")),
             "calls_ratio": ratio(p_usage.get("completion_calls"), b_usage.get("completion_calls")),
             "requests_ratio": ratio(p_traffic.get("requests"), b_traffic.get("requests")),
             "tokens_per_solved_ratio": ratio(p_usage.get("tokens_per_solved"), b_usage.get("tokens_per_solved")),
             "error_ratio_delta_pp": (
-                round(100.0 * ((p_traffic.get("error_ratio") or 0) - (b_traffic.get("error_ratio") or 0)), 2)
+                round(100.0 * (p_traffic["error_ratio"] - b_traffic["error_ratio"]), 2)
                 if p_traffic.get("error_ratio") is not None and b_traffic.get("error_ratio") is not None else None
             ),
-            "added_challenges": added if both_valid else [],
-            "regressed_challenges": regressed if both_valid else [],
-            "common_solved": common_solved if both_valid else [],
-            "common_unsolved": common_unsolved if both_valid else [],
+            "added_challenges": added if paired_final_ok else [],
+            "regressed_challenges": regressed if paired_final_ok else [],
+            "common_solved": common_solved if paired_final_ok else [],
+            "common_unsolved": common_unsolved if paired_final_ok else [],
             "only_primary": only_primary,
             "only_baseline": only_baseline,
-            "base_evidence_consistent": both_valid,
+            "base_evidence_consistent": paired_final_ok,
+            "config_differences": config_diffs,
+            "descriptive_only": comparison_kind != "final_paired",
         },
         "config_diff": {
             "primary_head": primary["run"].get("head_sha"),
@@ -1016,8 +1204,12 @@ def comparison_block(primary: dict[str, Any], baseline: dict[str, Any]) -> dict[
             "baseline_event": baseline["run"].get("event"),
             "primary_task_timeout_sec": primary["run"].get("task_timeout_sec"),
             "baseline_task_timeout_sec": baseline["run"].get("task_timeout_sec"),
-            "same_artex_build": (primary["run"].get("artex_build") or {}).get("commit") == (baseline["run"].get("artex_build") or {}).get("commit"),
-            "same_model": primary["run"].get("model") == baseline["run"].get("model"),
+            "same_suite": same_suite,
+            "same_mode": same_mode,
+            "same_budget": same_budget,
+            "same_artex_build": same_artex,
+            "same_model": same_model,
+            "differences": config_diffs,
         },
     }
 
@@ -1170,7 +1362,7 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
         <div class="kpi-meta">before {fmt_int(before_sample.get('solved')) if before_sample else '—'} → after {fmt_int(score.get('solved_after'))} · unknown truth {fmt_int(score.get('unknown_truth'))}</div>
       </div>
       <div class="kpi"><div class="kpi-label">Token consumption</div>
-        <div class="kpi-value">{fmt_num((usage.get('total_tokens') or 0)/1_000_000, 2)}M <span class="kpi-sub">input+output</span></div>
+        <div class="kpi-value">{fmt_num(usage.get('total_tokens')/1_000_000, 2) + 'M' if usage.get('total_tokens') is not None else 'N/A'} <span class="kpi-sub">input+output</span></div>
         <div class="kpi-meta">input {fmt_int(usage.get('input_tokens'))} · output {fmt_int(usage.get('output_tokens'))} · cache {fmt_int(usage.get('cache_read_tokens'))} ({fmt_num(usage.get('cache_read_pct_of_input'),2)}% of input)</div>
       </div>
       <div class="kpi"><div class="kpi-label">LLM turns (completion calls)</div>
@@ -1198,6 +1390,7 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
     exact_status = ", ".join(f"{esc(k)}: {fmt_int(v)}" for k, v in (traffic.get("status_counts") or {}).items())
 
     has_comparison = bool(comp and comp_base)
+    comp_paired_ok = bool(comp_delta and comp_delta.get("comparison_kind") == "final_paired")
     challenge_rows = []
     for c in p["cases"]:
         solved_val = c.get("solved_in_run")
@@ -1205,7 +1398,7 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
             solved_text = "yes"
             tag, tag_label = "solved", "solved"
             cstatus = c.get("comparison_status")
-            if has_comparison:
+            if has_comparison and comp_paired_ok:
                 if cstatus == "newly_solved":
                     tag, tag_label = "new", "newly solved (latest)"
                 elif cstatus == "common_solved":
@@ -1216,7 +1409,7 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
             solved_text = "no"
             tag, tag_label = "miss", "unsolved"
             cstatus = c.get("comparison_status")
-            if has_comparison:
+            if has_comparison and comp_paired_ok:
                 if cstatus == "regressed":
                     tag, tag_label = "warn", "regressed"
                 elif cstatus == "common_unsolved":
@@ -1232,7 +1425,8 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
             comp_text = "unknown" if bs is None else ("yes" if bs else "no")
             if c.get("comparison_status") == "not_selected_in_comparison":
                 comp_text = "not selected"
-            comparison_cells = f'<td>{esc(comp_text)}</td><td><span class="badge {tag}">{esc(tag_label)}</span></td>'
+            badge_text = tag_label if comp_paired_ok or not has_comparison else ("not compared" if c.get("comparison_status") == "not_comparable" else tag_label)
+            comparison_cells = f'<td>{esc(comp_text)}</td><td><span class="badge {tag}">{esc(badge_text)}</span></td>'
         challenge_rows.append(
             f'<tr><td><code>{esc(c["key"])}</code></td><td>{esc(c["name"])}</td><td>{esc(c["category"])}</td>'
             f'{comparison_cells}<td>{esc(solved_text)}</td></tr>'
@@ -1307,13 +1501,18 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
         delta_text = ""
         if comp_delta.get("base_evidence_consistent"):
             delta_text = (
-                f"<strong>Newly solved in latest run (+{esc(comp_delta.get('solved_gain'))} / +{esc(comp_delta.get('pass_rate_pp'))} pp):</strong> "
+                f"<strong>Paired gain on jointly evaluable common keys (+{esc(comp_delta.get('paired_solved_gain'))} / +{esc(comp_delta.get('pass_rate_pp'))} pp, n={fmt_int(comp_delta.get('paired_selected'))}):</strong> "
                 f"{esc(', '.join(added)) or '—'}<br>"
                 f"<strong>Regressed:</strong> {esc(', '.join(regressed)) or 'none'} · "
                 f"<strong>Still unsolved in both:</strong> {esc(', '.join(shared_miss)) or 'none'}"
             )
         else:
-            delta_text = "<strong>Comparison gain unavailable:</strong> one or both runs lack complete truth evidence."
+            diff_desc = ", ".join(comp_delta.get("config_differences") or []) or "evidence/status constraints"
+            delta_text = (
+                "<strong>Descriptive comparison only — no paired gain claim.</strong> "
+                f"Reason(s): {esc(diff_desc)}; comparison kind: {esc(comp_delta.get('comparison_kind'))}. "
+                "Full-suite headline differences are not used as improvement claims."
+            )
         if only_p or only_b:
             delta_text += f"<br><strong>Not selected in both:</strong> only primary={esc(', '.join(only_p)) or 'none'}; only baseline={esc(', '.join(only_b)) or 'none'}"
         comparison_html = f"""
@@ -1336,7 +1535,7 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
     token_bar = "".join(
         f'<div class="seg {cls}" style="width:{100.0*max(0,int(v))/tok_total:.3f}%" title="{esc(label)}: {fmt_int(v)}"></div>'
         for label, v, cls in seg
-    )
+    ) if usage.get("total_tokens") is not None else '<span class="muted" style="padding:6px 10px">Token usage unavailable</span>'
     legend = "".join(
         f'<span class="legend-item"><span class="swatch {cls}"></span>{esc(label)}: {fmt_int(v)}</span>'
         for label, v, cls in seg
@@ -1358,7 +1557,7 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
             return badge(f"{name}: true", "bad" if bad_when_true else ("ok" if good_when_true else "warn"))
         return badge(f"{name}: false", "ok")
     truth_status_val = validity.get("truth_snapshot_status")
-    truth_badge = badge(f"truth: {truth_status_val if truth_status_val is not None else 'n/a'}", "ok" if truth_status_val == "ok" else "warn")
+    truth_badge = badge(f"truth: {truth_status_val if truth_status_val is not None else 'n/a'}", "ok" if truth_status_val in ("ok", "ok_with_monitor_errors") else "warn")
 
     return f"""<!doctype html>
 <html lang="en">
@@ -1476,7 +1675,7 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
 
   <section class="card">
     <h2>Executive summary</h2>
-    <p><strong>Authoritative result:</strong> {esc(pass_fraction_text)} selected challenges passed via Juice Shop <code>/api/Challenges</code> truth delta ({esc(pass_rate_text)}). The ARTEX run ended with <strong>{esc(execution.get('task_status'))}</strong> at its {fmt_int(run.get('task_timeout_sec'))}s budget; goals met <strong>{fmt_int(execution.get('goals_met'))}/{fmt_int(execution.get('goals_total'))}</strong> and findings <strong>{fmt_int(execution.get('findings'))}</strong> are reported separately from challenge scoring.</p>
+    <p><strong>Authoritative result:</strong> {esc(pass_fraction_text)} selected challenges solved by this run via Juice Shop <code>/api/Challenges</code> per-case/truth delta ({esc(pass_rate_text)}). Task status <strong>{esc(execution.get('task_status'))}</strong>; configured per-task timeout {fmt_int(run.get('task_timeout_sec'))}s; summed task duration {fmt_num(execution.get('task_duration_sec'),1)}s; evaluator wall {fmt_num(run.get('wall_clock_sec'),1)}s; total budget {fmt_int(run.get('total_budget_sec'))}s. Goals met <strong>{fmt_int(execution.get('goals_met'))}/{fmt_int(execution.get('goals_total'))}</strong> and findings <strong>{fmt_int(execution.get('findings'))}</strong> are reported separately from challenge scoring.</p>
     <p class="muted">Truth evidence available: {esc(fmt_opt_bool(score.get('evidence_available')))} · unknown truth cases: {fmt_int(score.get('unknown_truth'))}. Model: {esc(run.get('model'))} via {esc(run.get('provider'))}. ARTEX build: <code>{esc((run.get('artex_build') or {}).get('commit'))}</code>. Framework commit: <code>{esc(run.get('head_sha'))}</code>. Mode: case={esc(run.get('case_mode'))}, goal={esc(run.get('goal_mode'))}.</p>
   </section>
 
@@ -1515,7 +1714,7 @@ def render_html(report: dict[str, Any], json_href: str = "detailed-report.json")
         <tr><td>Tokens / solved challenge</td><td>{fmt_int(usage.get('tokens_per_solved'))}</td></tr>
         <tr><td>Calls / solved challenge</td><td>{fmt_num(usage.get('calls_per_solved'))}</td></tr>
         <tr><td>Ledger source / status</td><td>{esc(usage.get('source'))} · {esc(usage.get('ledger_status'))}</td></tr>
-        <tr><td>Cost</td><td>not measured (free providers)</td></tr>
+        <tr><td>Model / routing</td><td>gateway alias; upstream provider/tier, retries and throttling not measured</td></tr>
       </tbody></table>
     </section>
   </div>

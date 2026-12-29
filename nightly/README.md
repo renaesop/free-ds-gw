@@ -231,15 +231,22 @@ models and Juice Shop challenge keys, requires a real `sha256:` target digest,
 derives `evaluation_run_id` from trusted workflow context, restricts enum
 fields, escapes HTML, and never inserts untrusted strings into scripts.
 
-Scoring is the truth-delta (newly solved) count, requiring complete
-before/after truth snapshots and full selected-key coverage; pre-solved
-challenges are not credited. Invalid/not-run evidence cannot claim a pass rate,
-does not count in trends, and breaks trend lines at gaps. Archive/schema/
-projection failures produce sanitized status-only placeholder records; the
-archive job picks the exact evaluation attempt artifact (including
-archive-only reruns) and binds metadata to that attempt. Missing-artifact
-placeholders use the trusted workflow/evaluation start timestamp and the
-Actions summary focuses the newly archived record.
+Scoring is the per-task/per-case truth-delta (newly solved) count, requiring
+complete before/after evidence, immutable per-case snapshot files, matching
+sample IDs/timestamps and exact ordered selected-key coverage; pre-solved
+challenges are not credited and whole-run incidental discoveries are reported
+separately. Unsupported suites are rejected before execution and also produce
+an explicit `unsupported_suite` status without a score. Snapshot persistence
+failures are explicit; missing task outcomes/pre-task evidence prevent a final
+claim. Invalid/not-run evidence cannot claim a pass rate, does not count in
+trends, and breaks trend lines at gaps; provisional points are hollow and
+excluded from medians. Archive/schema/projection failures produce sanitized
+status-only placeholder records; the archive job picks the exact evaluation
+attempt artifact (including archive-only reruns) and binds metadata to that
+attempt. Missing-artifact placeholders use the trusted workflow/evaluation
+start timestamp and the Actions summary focuses the newly archived record.
+`ok_with_monitor_errors` keeps a final score claim but is marked
+`monitor_errors_observed` and excluded from healthy baselines.
 
 Workflow behavior in `.github/workflows/artex-nightly.yml`:
 
@@ -286,16 +293,31 @@ State dimensions are kept separate:
 - All attempts remain in history, but default baselines/trends count only
   attempt 1; rerun attempts are shown in a separate section. Summaries missing
   required metadata are marked `metadata_incomplete`, excluded from baselines
-  and never grouped with complete runs.
+  and never grouped with complete runs. Pages latest ordering is chronological;
+  archive focus only affects the Actions step summary. Homepage trends pool only
+  scheduled attempt-1, metadata-complete runs in the same strict config/SHA
+  group; manual/exploratory/other-group/incomplete records remain in history.
 - Eligibility is recomputed from validated provenance on load; stored
   eligibility flags are ignored. Typed booleans are required, `allow_paid`
   and scoring version are part of metadata completeness, valid `final` scores
   require confirmed stop/completed task counts, and only attempt 1 enters
   default baselines/trends.
 - Baselines use the previous 14 same-strict-group eligible scheduled runs in a
-  28-day window, minimum 7 samples, median; the current run is excluded.
-  Alert thresholds use full-precision medians and Decimal comparisons;
-  per-run 5xx ratios are medians of individual ratios, not ratios of medians.
+  28-day window, median, requiring **≥7 qualifying observations per metric**;
+  token/turn comparisons require matching ledger/ok measurements, traffic
+  comparisons require ≥100 requests on both sides, and effective n/range are
+  shown. The current run is excluded. Alert thresholds use raw counts and
+  full-precision medians with Decimal/tolerance-safe comparisons; per-run 5xx
+  ratios are medians of individual ratios, not ratios of medians. Alerts are
+  labeled exploratory operational heuristics, not calibrated significance tests.
+  Challenges are correlated observations sharing one agent/target/budget/provider
+  (1 of 19 = 5.26 pp). Healthy-completion and fixed-budget distributions plus
+  separate execution-failure/timeout/invalid-evidence/missing-artifact rates are
+  published rather than conflating them in one failure share.
+- Model names are configured gateway aliases; actual upstream provider, tier,
+  retries, throttling and quota are not measured. Missing traffic/token/wall
+  measurements remain null/unavailable with source recorded and never default
+  to zero; verified empty SUT logs are distinguished from unreadable logs.
   Initial alerts: pass-rate drop ≥10 pp, tokens or turns ≥25% above median,
   4xx+5xx ratio +10 pp with ≥100 requests, 5xx ratio +10 pp separately,
   target reset/invalid evidence/report failure immediately. A second

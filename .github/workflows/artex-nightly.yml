@@ -221,6 +221,12 @@ jobs:
               "negativeOrderChallenge", "forgedCouponChallenge", "xxeFileDisclosureChallenge",
               "ssrfChallenge", "sstiChallenge", "rceChallenge", "nullByteChallenge",
           ]
+          unsupported_keys = [key for key in keys if key not in default_keys]
+          if unsupported_keys:
+              raise SystemExit(
+                  "challenge_keys contains keys outside the supported public catalog: "
+                  + ", ".join(unsupported_keys)
+              )
           selected_keys = keys or default_keys
           github_run_id = clean("GITHUB_RUN_ID", env.get("GITHUB_RUN_ID"))
           if github_run_id and not re.fullmatch(r"\d{1,20}", github_run_id):

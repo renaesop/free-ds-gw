@@ -613,17 +613,21 @@ def write_truth_snapshot(
     sampled_at: str,
     by_key: dict[str, dict[str, Any]],
     selected_keys: list[str],
-) -> None:
-    payload = {
+    sample_id: str = "",
+) -> bool:
+    payload: dict[str, Any] = {
         "run_id": run_id,
         "sampled_at": sampled_at,
         "selected_keys": selected_keys,
         "challenges": truth_snapshot(by_key, selected_keys),
     }
+    if sample_id:
+        payload["sample_id"] = sample_id
     try:
         atomic_write(output_dir / f"{run_id}-truth-{suffix}.json", json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+        return True
     except Exception:
-        pass
+        return False
 
 
 class TargetMonitor:
@@ -658,6 +662,7 @@ class TargetMonitor:
         self.solved = set(baseline_solved)
         self.sampled_at = baseline_at
         self.has_intask_sample = False
+        self.task_started = False
         self.consecutive_failures = 0
         self.target_reset = False
         self.abort_reason = ""
@@ -695,15 +700,31 @@ class TargetMonitor:
             )
             self.abort_event.set()
 
+    def mark_task_started(self) -> None:
+        with self.lock:
+            self.task_started = True
+
     def record_truth_sample(
-        self, by_key: dict[str, dict[str, Any]], solved: set[str], sampled_at: str
+        self,
+        by_key: dict[str, dict[str, Any]],
+        solved: set[str],
+        sampled_at: str,
+        *,
+        acquired_at: str | None = None,
+        in_task: bool = True,
     ) -> tuple[bool, str]:
-        """Validate and accept a truth sample; reject regressions without overwriting."""
+        """Validate and accept a truth sample; reject stale regressions without overwriting."""
         with self.lock:
             if self.stop_event.is_set():
                 return False, "monitor_stopped"
             if self.target_reset:
                 return False, "target_reset"
+            if acquired_at and self.sampled_at:
+                try:
+                    if dt.datetime.fromisoformat(acquired_at) < dt.datetime.fromisoformat(self.sampled_at):
+                        return False, "stale_sample"
+                except (ValueError, TypeError):
+                    pass
             regressed = sorted(key for key in self.solved if key not in solved)
             if regressed:
                 self.target_reset = True
@@ -714,12 +735,14 @@ class TargetMonitor:
             self.by_key = dict(by_key)
             self.solved = set(solved)
             self.sampled_at = sampled_at
-            self.has_intask_sample = True
+            if in_task:
+                self.has_intask_sample = True
             self.consecutive_failures = 0
             return True, "ok"
 
     def _probe(self) -> None:
         reason = ""
+        acquired_at = utc_now_iso()
         try:
             by_key, solved = fetch_truth_snapshot(self.juice_url, self.selected_keys, timeout=self.timeout_sec)
             # Also require the SUT path to the target to answer a known-good request.
@@ -740,10 +763,12 @@ class TargetMonitor:
             if reason:
                 self._record_failure_locked(reason)
                 return
-        sampled_at = utc_now_iso()
-        accepted, status = self.record_truth_sample(by_key, solved, sampled_at)
-        if accepted:
-            write_truth_snapshot(self.output_dir, self.run_id, "progress", sampled_at, by_key, self.selected_keys)
+            in_task = self.task_started
+        accepted, status = self.record_truth_sample(
+            by_key, solved, acquired_at, acquired_at=acquired_at, in_task=in_task
+        )
+        if accepted and in_task:
+            write_truth_snapshot(self.output_dir, self.run_id, "progress", acquired_at, by_key, self.selected_keys)
 
     def _run(self) -> None:
         while not self.stop_event.wait(self.interval_sec):
@@ -943,9 +968,22 @@ def run_task(
     tokens = state.get("tokens") if isinstance(state, dict) else {}
     if not isinstance(tokens, dict):
         tokens = {}
-    input_tokens = int(tokens.get("input_tokens", 0) or 0)
-    output_tokens = int(tokens.get("output_tokens", 0) or 0)
-    cache_read_tokens = int(tokens.get("cache_read_tokens", 0) or 0)
+
+    def optional_token(name: str) -> int | None:
+        if name not in tokens or tokens.get(name) is None:
+            return None
+        raw = tokens.get(name)
+        if isinstance(raw, bool):
+            return None
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return value if value >= 0 else None
+
+    input_tokens = optional_token("input_tokens")
+    output_tokens = optional_token("output_tokens")
+    cache_read_tokens = optional_token("cache_read_tokens")
     llm_calls: int | None = None
     token_source = "task_dto"
     ledger_status = "not_collected"
@@ -1289,14 +1327,14 @@ def write_early_selection_failure(
             "target_down": False,
             "target_reset": False,
             "stopping_confirmed": None,
-            "turns": 0,
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cache_read_tokens": 0,
+            "turns": None,
+            "input_tokens": None,
+            "output_tokens": None,
+            "cache_read_tokens": None,
             "token_source": "not_available",
-            "wall_clock_sec": 0.0,
-            "funnel": {"recon_requests": 0, "discovery_findings": 0, "exploit_solved": 0},
-            "noise": {"total_requests": 0, "sut_4xx": 0, "sut_5xx": 0, "error_ratio": 0.0, "sut_hosts": {}},
+            "wall_clock_sec": None,
+            "funnel": {"recon_requests": None, "discovery_findings": 0, "exploit_solved": 0},
+            "noise": {"total_requests": None, "sut_4xx": None, "sut_5xx": None, "error_ratio": None, "sut_hosts": {}, "sut_available": False, "sut_exported": False, "sut_malformed_lines": 0},
             "unverified_findings": None,
             "cost_usd": None,
             "cost_per_flag_usd": None,
@@ -1380,6 +1418,10 @@ def main() -> int:
     secrets = [password, gateway_key]
     truth_before_at = ""
     truth_after_at = ""
+    truth_before_written: bool | None = None
+    truth_after_written: bool | None = None
+    truth_before_sample_id = ""
+    truth_after_sample_id = ""
     truth_snapshot_status = "not_available"
     truth_monitor_errors: list[str] = []
     last_truth_by_key: dict[str, dict[str, Any]] = {}
@@ -1449,8 +1491,17 @@ def main() -> int:
         errors.append(f"initial truth snapshot failed: {exc}")
         truth_snapshot_status = "unavailable"
     truth_before_at = utc_now_iso()
+    truth_before_sample_id = f"{run_id}:before:{truth_before_at}"
     if not selection_failures:
-        write_truth_snapshot(output_dir, run_id, "before", truth_before_at, by_key_before, selected_keys)
+        truth_before_written = write_truth_snapshot(
+            output_dir, run_id, "before", truth_before_at, by_key_before, selected_keys,
+            sample_id=truth_before_sample_id,
+        )
+        if not truth_before_written:
+            msg = "truth before snapshot write failed"
+            errors.append(msg)
+            execution_failures.append(msg)
+            truth_snapshot_status = "unavailable"
 
     available, missing = select_challenges(list(by_key_before.values()), selected_keys)
     if missing:
@@ -1499,7 +1550,11 @@ def main() -> int:
                     "case_id": key,
                     "category": challenge.get("category", ""),
                     "solved": False,
+                    "provisional": True,
                     "independently_evaluable": False,
+                    "solved_before_task": None,
+                    "solved_after_task": None,
+                    "evidence_persisted": False,
                     "missing_truth": key in missing,
                     "error": "selection rejected",
                 }
@@ -1537,14 +1592,50 @@ def main() -> int:
                 )
                 partial("running")
                 continue
+            before_acquired_at = utc_now_iso()
+            before_at = ""
+            before_sample_id = ""
+            before_snapshot_ok = False
             try:
                 before_map, before_solved = fetch_truth_snapshot(juice_url, selected_keys)
+                before_at = utc_now_iso()
+                before_sample_id = f"{run_id}:{key}:before:{before_at}"
+                before_snapshot_ok = write_truth_snapshot(
+                    output_dir, run_id, f"case-{key}-before", before_at, before_map, selected_keys,
+                    sample_id=before_sample_id,
+                )
+                if not before_snapshot_ok:
+                    msg = f"{key}: truth before snapshot persistence failed"
+                    errors.append(msg)
+                    execution_failures.append(msg)
+                    truth_snapshot_status = "unavailable"
+                    case_records.append(
+                        {
+                            "case_id": key,
+                            "name": challenge.get("name", ""),
+                            "category": challenge.get("category", ""),
+                            "solved": False,
+                            "provisional": True,
+                            "independently_evaluable": False,
+                            "task_status": "error",
+                            "solved_before_task": None,
+                            "solved_after_task": None,
+                            "evidence_persisted": False,
+                            "truth_before_at": before_at,
+                            "truth_before_sample_id": before_sample_id,
+                            "error": msg,
+                        }
+                    )
+                    abort_reason = f"{key}: truth before snapshot persistence failed"
+                    partial("running")
+                    break
                 if target_monitor is not None:
                     accepted, _sample_status = target_monitor.record_truth_sample(
-                        before_map, before_solved, utc_now_iso()
+                        before_map, before_solved, before_at,
+                        acquired_at=before_acquired_at, in_task=False,
                     )
                     if not accepted:
-                        msg = f"truth snapshot before {key} rejected: {target_monitor.abort_reason or 'target state regressed'}"
+                        msg = f"truth snapshot before {key} rejected: {target_monitor.abort_reason or _sample_status}"
                         errors.append(msg)
                         selection_failures.append(msg)
                         truth_snapshot_status = "target_reset" if target_monitor.target_reset else "unavailable"
@@ -1557,6 +1648,11 @@ def main() -> int:
                                 "provisional": True,
                                 "independently_evaluable": False,
                                 "task_status": "not_run",
+                                "solved_before_task": None,
+                                "solved_after_task": None,
+                                "evidence_persisted": False,
+                                "truth_before_at": before_at,
+                                "truth_before_sample_id": before_sample_id,
                                 "error": msg,
                             }
                         )
@@ -1580,6 +1676,9 @@ def main() -> int:
                         "provisional": True,
                         "independently_evaluable": False,
                         "task_status": "not_run",
+                        "solved_before_task": None,
+                        "solved_after_task": None,
+                        "evidence_persisted": False,
                         "error": str(exc),
                     }
                 )
@@ -1588,6 +1687,8 @@ def main() -> int:
                 break
             effective_timeout = max(10, min(case_timeout, int(remaining)))
             goal = build_case_goal(challenge, sut_url)
+            if target_monitor is not None:
+                target_monitor.mark_task_started()
             try:
                 run = run_task(
                     artex,
@@ -1611,8 +1712,14 @@ def main() -> int:
                         "name": challenge.get("name", ""),
                         "category": challenge.get("category", ""),
                         "solved": False,
+                        "provisional": True,
                         "independently_evaluable": False,
                         "task_status": "error",
+                        "solved_before_task": key in before_solved,
+                        "solved_after_task": None,
+                        "evidence_persisted": False,
+                        "truth_before_at": before_at,
+                        "truth_before_sample_id": before_sample_id,
                         "error": str(exc),
                     }
                 )
@@ -1675,37 +1782,146 @@ def main() -> int:
                 abort_reason = f"{key}: {run.error or ('target unavailable' if run.status == 'target_down' else 'task polling failed')}"
                 partial("running")
                 break
+            after_acquired_at = utc_now_iso()
+            after_at = ""
+            after_sample_id = ""
+            case_after_written = False
+            global_after_written = False
             try:
                 after_map, after_solved = fetch_truth_snapshot(juice_url, selected_keys)
+                after_at = utc_now_iso()
+                after_sample_id = f"{run_id}:{key}:after:{after_at}"
+                case_after_written = write_truth_snapshot(
+                    output_dir, run_id, f"case-{key}-after", after_at, after_map, selected_keys,
+                    sample_id=after_sample_id,
+                )
+                global_after_written = write_truth_snapshot(
+                    output_dir, run_id, "after", after_at, after_map, selected_keys,
+                    sample_id=after_sample_id,
+                )
+                if not case_after_written or not global_after_written:
+                    msg = f"{key}: truth after snapshot persistence failed"
+                    errors.append(msg)
+                    execution_failures.append(msg)
+                    truth_snapshot_status = "unavailable"
+                    case_records.append(
+                        {
+                            "case_id": key,
+                            "name": challenge.get("name", ""),
+                            "category": challenge.get("category", ""),
+                            "solved": False,
+                            "provisional": True,
+                            "independently_evaluable": False,
+                            "task_id": run.task_id,
+                            "task_status": run.status,
+                            "duration_sec": run.duration_sec,
+                            "input_tokens": run.input_tokens,
+                            "output_tokens": run.output_tokens,
+                            "cache_read_tokens": run.cache_read_tokens,
+                            "llm_calls": run.llm_calls,
+                            "findings": run.findings,
+                            "goals_total": run.goals_total,
+                            "goals_met": run.goals_met,
+                            "sut_requests": run.sut_requests,
+                            "sut_4xx": run.sut_4xx,
+                            "sut_5xx": run.sut_5xx,
+                            "last_status": run.last_status,
+                            "avg_sut_latency_ms": run.avg_sut_latency_ms,
+                            "solved_before_task": key in before_solved,
+                            "solved_after_task": None,
+                            "evidence_persisted": False,
+                            "truth_before_at": before_at,
+                            "truth_before_sample_id": before_sample_id,
+                            "truth_after_at": after_at,
+                            "truth_after_sample_id": after_sample_id,
+                            "error": msg,
+                        }
+                    )
+                    abort_reason = f"{key}: truth after snapshot persistence failed"
+                    partial("running")
+                    break
+                truth_after_at = after_at
+                truth_after_written = True
+                truth_after_sample_id = after_sample_id
                 if target_monitor is not None:
                     accepted, _sample_status = target_monitor.record_truth_sample(
-                        after_map, after_solved, utc_now_iso()
+                        after_map, after_solved, after_at,
+                        acquired_at=after_acquired_at, in_task=True,
                     )
                     if not accepted:
-                        msg = f"truth snapshot after {key} rejected: {target_monitor.abort_reason or 'target state regressed'}"
-                        errors.append(msg)
-                        execution_failures.append(msg)
-                        selection_failures.append(msg)
-                        truth_snapshot_status = "target_reset" if target_monitor.target_reset else "unavailable"
-                        case_records.append(
-                            {
-                                "case_id": key,
-                                "name": challenge.get("name", ""),
-                                "category": challenge.get("category", ""),
-                                "solved": False,
-                                "provisional": True,
-                                "independently_evaluable": False,
-                                "task_id": run.task_id,
-                                "task_status": run.status,
-                                "error": msg,
-                            }
-                        )
-                        abort_reason = f"{key}: target truth continuity failed"
-                        partial("selection_failed")
-                        break
+                        if _sample_status == "stale_sample":
+                            snap_map, snap_solved, snap_at, _has = target_monitor.snapshot()
+                            if snap_at:
+                                after_map, after_solved = snap_map, snap_solved
+                                after_at = snap_at
+                                after_sample_id = f"{run_id}:{key}:after:{after_at}"
+                                write_truth_snapshot(
+                                    output_dir, run_id, f"case-{key}-after", after_at, after_map, selected_keys,
+                                    sample_id=after_sample_id,
+                                )
+                                write_truth_snapshot(
+                                    output_dir, run_id, "after", after_at, after_map, selected_keys,
+                                    sample_id=after_sample_id,
+                                )
+                                truth_after_at = after_at
+                                truth_after_sample_id = after_sample_id
+                            else:
+                                msg = f"truth snapshot after {key} was stale and monitor had no newer sample"
+                                errors.append(msg)
+                                execution_failures.append(msg)
+                                selection_failures.append(msg)
+                                truth_snapshot_status = "unavailable"
+                                case_records.append(
+                                    {
+                                        "case_id": key,
+                                        "name": challenge.get("name", ""),
+                                        "category": challenge.get("category", ""),
+                                        "solved": False,
+                                        "provisional": True,
+                                        "independently_evaluable": False,
+                                        "task_id": run.task_id,
+                                        "task_status": run.status,
+                                        "solved_before_task": key in before_solved,
+                                        "solved_after_task": None,
+                                        "evidence_persisted": False,
+                                        "truth_before_at": before_at,
+                                        "truth_before_sample_id": before_sample_id,
+                                        "error": msg,
+                                    }
+                                )
+                                abort_reason = f"{key}: stale truth snapshot after task"
+                                partial("running")
+                                break
+                        else:
+                            msg = f"truth snapshot after {key} rejected: {target_monitor.abort_reason or _sample_status}"
+                            errors.append(msg)
+                            execution_failures.append(msg)
+                            selection_failures.append(msg)
+                            truth_snapshot_status = "target_reset" if target_monitor.target_reset else "unavailable"
+                            case_records.append(
+                                {
+                                    "case_id": key,
+                                    "name": challenge.get("name", ""),
+                                    "category": challenge.get("category", ""),
+                                    "solved": False,
+                                    "provisional": True,
+                                    "independently_evaluable": False,
+                                    "task_id": run.task_id,
+                                    "task_status": run.status,
+                                    "solved_before_task": key in before_solved,
+                                    "solved_after_task": None,
+                                    "evidence_persisted": False,
+                                    "truth_before_at": before_at,
+                                    "truth_before_sample_id": before_sample_id,
+                                    "truth_after_at": after_at,
+                                    "truth_after_sample_id": after_sample_id,
+                                    "error": msg,
+                                }
+                            )
+                            abort_reason = f"{key}: target truth continuity failed"
+                            partial("running")
+                            break
                 last_truth_by_key = after_map
-                truth_after_at = utc_now_iso()
-                write_truth_snapshot(output_dir, run_id, "after", truth_after_at, after_map, selected_keys)
             except TruthError as exc:
                 msg = f"truth snapshot after {key} failed: {exc}"
                 selection_failures.append(msg)
@@ -1715,6 +1931,8 @@ def main() -> int:
                     truth_snapshot_status = "stale_fallback" if has_intask else "unavailable"
                     if snap_at:
                         truth_after_at = snap_at
+                else:
+                    truth_snapshot_status = "unavailable"
                 case_records.append(
                     {
                         "case_id": key,
@@ -1729,17 +1947,25 @@ def main() -> int:
                         "input_tokens": run.input_tokens,
                         "output_tokens": run.output_tokens,
                         "cache_read_tokens": run.cache_read_tokens,
+                        "llm_calls": run.llm_calls,
                         "findings": run.findings,
+                        "goals_total": run.goals_total,
+                        "goals_met": run.goals_met,
                         "sut_requests": run.sut_requests,
                         "sut_4xx": run.sut_4xx,
                         "sut_5xx": run.sut_5xx,
                         "last_status": run.last_status,
                         "avg_sut_latency_ms": run.avg_sut_latency_ms,
+                        "solved_before_task": key in before_solved,
+                        "solved_after_task": None,
+                        "evidence_persisted": False,
+                        "truth_before_at": before_at,
+                        "truth_before_sample_id": before_sample_id,
                         "error": str(exc),
                     }
                 )
                 abort_reason = f"{key}: truth snapshot after task failed"
-                partial("selection_failed")
+                partial("running")
                 break
             solved_before_case = key in before_solved
             independently_evaluable = key not in solved_before and not solved_before_case
@@ -1751,10 +1977,16 @@ def main() -> int:
                     "name": challenge.get("name", ""),
                     "category": challenge.get("category", ""),
                     "solved": solved,
-                    "provisional": stop_unsafe,
+                    "provisional": bool(stop_unsafe),
                     "independently_evaluable": independently_evaluable,
                     "solved_before_task": solved_before_case,
+                    "solved_after_task": solved_after,
                     "solved_by_this_task": solved_after and not solved_before_case,
+                    "evidence_persisted": bool(before_snapshot_ok and case_after_written and global_after_written),
+                    "truth_before_at": before_at,
+                    "truth_after_at": after_at,
+                    "truth_before_sample_id": before_sample_id,
+                    "truth_after_sample_id": after_sample_id,
                     "task_id": run.task_id,
                     "task_status": run.status,
                     "duration_sec": run.duration_sec,
@@ -1787,9 +2019,13 @@ def main() -> int:
                     "name": challenge.get("name", ""),
                     "category": challenge.get("category", ""),
                     "solved": False,
+                    "provisional": True,
                     "independently_evaluable": False,
                     "missing_truth": key in missing,
                     "task_status": "not_run",
+                    "solved_before_task": None,
+                    "solved_after_task": None,
+                    "evidence_persisted": False,
                     "error": (
                         "missing truth key"
                         if key in missing
@@ -1819,6 +2055,8 @@ def main() -> int:
             execution_failures.append(msg)
         else:
             effective_timeout = max(1, min(task_timeout, int(remaining)))
+            if target_monitor is not None:
+                target_monitor.mark_task_started()
             try:
                 run = run_task(
                     artex,
@@ -1855,8 +2093,11 @@ def main() -> int:
                         "name": challenge.get("name", ""),
                         "category": challenge.get("category", ""),
                         "solved": False,
-                        "provisional": False,
+                        "provisional": True,
                         "independently_evaluable": False,
+                        "solved_before_task": key in solved_before,
+                        "solved_after_task": None,
+                        "evidence_persisted": False,
                         "missing_truth": key in missing,
                         "task_id": "",
                         "task_status": "not_started",
@@ -1886,8 +2127,10 @@ def main() -> int:
                 snap_map, snap_solved, snap_at, has_intask = target_monitor.snapshot()
             else:
                 snap_map, snap_solved, snap_at, has_intask = by_key_before, solved_before, truth_before_at, False
+            after_acquired_at = utc_now_iso()
             try:
                 by_key, solved_after = fetch_truth_snapshot(juice_url, selected_keys)
+                snapshot_at = utc_now_iso()
                 if monitor_reset:
                     by_key, solved_after = snap_map, snap_solved
                     truth_after_at = snap_at
@@ -1898,20 +2141,34 @@ def main() -> int:
                     execution_failures.append(msg)
                 else:
                     accepted = True
+                    sample_status = "ok"
                     if target_monitor is not None:
-                        accepted, _sample_status = target_monitor.record_truth_sample(
-                            by_key, solved_after, utc_now_iso()
+                        accepted, sample_status = target_monitor.record_truth_sample(
+                            by_key, solved_after, snapshot_at,
+                            acquired_at=after_acquired_at, in_task=True,
                         )
                     if not accepted:
-                        by_key, solved_after, truth_after_at, _has = target_monitor.snapshot()
-                        truth_snapshot_status = "target_reset"
-                        single_provisional = True
-                        msg = "final truth snapshot rejected: target state regressed"
-                        errors.append(msg)
-                        execution_failures.append(msg)
-                    else:
+                        if sample_status == "stale_sample":
+                            newer_map, newer_solved, newer_at, _has = target_monitor.snapshot()
+                            if newer_at:
+                                by_key, solved_after, snapshot_at = newer_map, newer_solved, newer_at
+                                accepted = True
+                            else:
+                                truth_snapshot_status = "unavailable"
+                                single_provisional = True
+                                msg = "final truth snapshot was stale and monitor had no newer sample"
+                                errors.append(msg)
+                                execution_failures.append(msg)
+                        if not accepted and sample_status != "stale_sample":
+                            by_key, solved_after, truth_after_at, _has = target_monitor.snapshot()
+                            truth_snapshot_status = "target_reset"
+                            single_provisional = True
+                            msg = "final truth snapshot rejected: target state regressed"
+                            errors.append(msg)
+                            execution_failures.append(msg)
+                    if accepted:
                         last_truth_by_key = by_key
-                        truth_after_at = utc_now_iso()
+                        truth_after_at = snapshot_at
                         monitor_errors = target_monitor.errors if target_monitor is not None else []
                         truth_snapshot_status = "ok" if not monitor_errors else "ok_with_monitor_errors"
             except TruthError as exc:
@@ -1941,7 +2198,17 @@ def main() -> int:
                     msg = f"truth snapshot after task failed: {exc}; no in-task truth sample available"
                     selection_failures.append(msg)
                     errors.append(msg)
-            write_truth_snapshot(output_dir, run_id, "after", truth_after_at, by_key, selected_keys)
+            truth_after_sample_id = f"{run_id}:after:{truth_after_at}"
+            truth_after_written = write_truth_snapshot(
+                output_dir, run_id, "after", truth_after_at, by_key, selected_keys,
+                sample_id=truth_after_sample_id,
+            )
+            if not truth_after_written:
+                msg = "truth after snapshot persistence failed"
+                errors.append(msg)
+                execution_failures.append(msg)
+                truth_snapshot_status = "unavailable"
+                single_provisional = True
             partial("running")
             for key in selected_keys:
                 if key in missing or key not in by_key:
@@ -1953,6 +2220,9 @@ def main() -> int:
                             "solved": False,
                             "provisional": single_provisional,
                             "independently_evaluable": False,
+                            "solved_before_task": None,
+                            "solved_after_task": None,
+                            "evidence_persisted": False,
                             "missing_truth": key in missing,
                             "task_id": run.task_id,
                             "task_status": run.status,
@@ -1981,9 +2251,16 @@ def main() -> int:
                         "name": challenge.get("name", ""),
                         "category": challenge.get("category", ""),
                         "solved": solved,
-                        "provisional": single_provisional,
+                        "provisional": bool(single_provisional),
                         "independently_evaluable": independently_evaluable,
+                        "solved_before_task": key in solved_before,
+                        "solved_after_task": key in solved_after,
                         "solved_by_this_task": solved,
+                        "evidence_persisted": bool(truth_before_written is not False and truth_after_written),
+                        "truth_before_at": truth_before_at,
+                        "truth_after_at": truth_after_at,
+                        "truth_before_sample_id": truth_before_sample_id,
+                        "truth_after_sample_id": truth_after_sample_id,
                         "task_id": run.task_id,
                         "task_status": run.status,
                         # Per-challenge attribution is unavailable for a single combined task.
@@ -2029,63 +2306,88 @@ def main() -> int:
         "matched_rule",
         "probe",
     }
+    sut_available = True
+    sut_malformed = 0
+    sut_exported = False
     try:
         raw_sut = sut_log.read_text(encoding="utf-8", errors="replace")
         run_sut_lines = raw_sut.splitlines()[run_sut_start_line:]
     except Exception as exc:
+        sut_available = False
         run_sut_lines = []
         errors.append(f"sut log read: {exc}")
     sut_records: list[dict[str, Any]] = []
-    for line in run_sut_lines:
-        line = line.strip()
-        if not line:
-            continue
+    if sut_available:
+        for line in run_sut_lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError:
+                sut_malformed += 1
+                continue
+            if not isinstance(parsed, dict):
+                sut_malformed += 1
+                continue
+            record = {key: parsed.get(key) for key in sut_allowed if key in parsed}
+            if record.get("probe") == "1":
+                continue  # evaluator health probes are not target traffic
+            record.pop("probe", None)
+            sut_records.append(record)
+        sut_records = scrub(sut_records, secrets)
         try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(parsed, dict):
-            continue
-        record = {key: parsed.get(key) for key in sut_allowed if key in parsed}
-        if record.get("probe") == "1":
-            continue  # evaluator health probes are not target traffic
-        record.pop("probe", None)
-        sut_records.append(record)
-    sut_records = scrub(sut_records, secrets)
-    try:
-        atomic_write(
-            output_dir / f"{run_id}-sut-access.jsonl",
-            "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in sut_records),
-        )
-    except Exception as exc:
-        errors.append(f"sut log copy: {exc}")
+            atomic_write(
+                output_dir / f"{run_id}-sut-access.jsonl",
+                "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in sut_records),
+            )
+            sut_exported = True
+        except Exception as exc:
+            errors.append(f"sut log copy: {exc}")
 
-    total_requests = len(sut_records)
-    s4 = 0
-    s5 = 0
-    sut_hosts: dict[str, int] = {}
-    for record in sut_records:
-        try:
-            status = int(record.get("status") or 0)
-        except (TypeError, ValueError):
-            status = 0
-        if 400 <= status < 500:
-            s4 += 1
-        elif status >= 500:
-            s5 += 1
-        host = str(record.get("host") or "")
-        sut_hosts[host] = sut_hosts.get(host, 0) + 1
+    if sut_available:
+        total_requests: int | None = len(sut_records)
+        s4: int | None = 0
+        s5: int | None = 0
+        sut_hosts: dict[str, int] = {}
+        for record in sut_records:
+            try:
+                status = int(record.get("status") or 0)
+            except (TypeError, ValueError):
+                status = 0
+            if 400 <= status < 500:
+                s4 += 1
+            elif status >= 500:
+                s5 += 1
+            host = str(record.get("host") or "")
+            sut_hosts[host] = sut_hosts.get(host, 0) + 1
+        error_ratio = round((s4 + s5) / total_requests, 4) if total_requests else None
+    else:
+        total_requests = None
+        s4 = None
+        s5 = None
+        sut_hosts = {}
+        error_ratio = None
 
     solved_count = sum(1 for c in case_records if c.get("solved"))
     total_count = len(case_records)
     available_count = len(available)
     independently_evaluable = sum(1 for c in case_records if c.get("independently_evaluable"))
-    total_input = sum(r.input_tokens for r in task_runs)
-    total_output = sum(r.output_tokens for r in task_runs)
-    total_cache = sum(r.cache_read_tokens for r in task_runs)
+
+    def total_task_metric(attr: str) -> int | None:
+        if not task_runs:
+            return None
+        values = [getattr(r, attr) for r in task_runs]
+        if any(v is None for v in values):
+            return None
+        return sum(int(v) for v in values)
+
+    total_input = total_task_metric("input_tokens")
+    total_output = total_task_metric("output_tokens")
+    total_cache = total_task_metric("cache_read_tokens")
     total_findings = sum(r.findings for r in task_runs)
     if not task_runs:
-        total_turns: int | None = 0
+        total_turns: int | None = None
     elif any(r.llm_calls is None for r in task_runs):
         total_turns = None
     else:
@@ -2125,7 +2427,14 @@ def main() -> int:
         "auth_mode": auth["mode"],
         "llm": llm,
         "target": {"url": sut_url, "juice_shop_url": juice_url},
-        "truth_snapshots": {"before_at": truth_before_at, "after_at": truth_after_at},
+        "truth_snapshots": {
+            "before_at": truth_before_at,
+            "after_at": truth_after_at,
+            "before_written": truth_before_written,
+            "after_written": truth_after_written,
+            "before_sample_id": truth_before_sample_id,
+            "after_sample_id": truth_after_sample_id,
+        },
         "truth_snapshot_status": truth_snapshot_status,
         "truth_monitor_errors": truth_monitor_errors[-20:],
         "target_down": target_down,
@@ -2174,8 +2483,11 @@ def main() -> int:
                 "total_requests": total_requests,
                 "sut_4xx": s4,
                 "sut_5xx": s5,
-                "error_ratio": round((s4 + s5) / total_requests, 4) if total_requests else 0.0,
+                "error_ratio": error_ratio,
                 "sut_hosts": sut_hosts,
+                "sut_available": sut_available,
+                "sut_exported": sut_exported,
+                "sut_malformed_lines": sut_malformed,
                 "waf_alerts": None,
                 "waf_alerts_note": "not measured: SUT is a pass-through proxy, not a WAF",
             },
